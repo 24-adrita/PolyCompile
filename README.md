@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://polycompile-ti9j.onrender.com/">
-    <strong>🚀 LIVE DEMO — Try PolyCompile Online</strong>
+    <strong> LIVE DEMO — Try PolyCompile Online</strong>
   </a>
 </p>
 
