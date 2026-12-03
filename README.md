@@ -1,4 +1,4 @@
-# MultiLang Compiler Lab
+# PolyCompiler
 
 A web-based multi-language compiler and code execution environment. Write, compile, and run C, C++, and Java code directly in your browser with real-time feedback.
 
