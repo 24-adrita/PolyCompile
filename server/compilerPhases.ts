@@ -1,0 +1,4470 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findJavap, getSanitizedExecEnv, whichTool } from './environment.ts';
+import { extractJavaEntryMeta } from './runner.ts';
+import type {
+  AnalyzeResponse,
+  AstNode,
+  PhaseResult,
+  SymbolEntry,
+  SyntaxAnalysisResult,
+  SyntaxErrorDetail,
+  SyntaxValidationCheck,
+  Token,
+} from './types.ts';
+
+// ============================================================================
+// SECTION 1: SHARED UTILITIES, LEXER ENGINE & DELIMITER VALIDATOR
+// ============================================================================
+
+interface LexerConfig {
+  language: 'c' | 'cpp' | 'java';
+  keywords: Set<string>;
+  allowPreprocessor: boolean;
+  allowRawStrings: boolean;
+  allowTextBlocks: boolean;
+  allowAnnotations: boolean;
+  allowDigitQuoteSep: boolean;
+  allowDollarId: boolean;
+}
+
+const THREE_CHAR_OPS = new Set(['>>>', '>>=', '<<=', '...', '->*', '<=>']);
+const TWO_CHAR_OPS = new Set([
+  '::', '==', '!=', '<=', '>=', '&&', '||', '++', '--',
+  '+=', '-=', '*=', '/=', '%=', '<<', '>>', '->', '&=', '|=', '^=', '.*', '##',
+]);
+
+function isDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+function isAlpha(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function isAlnum(ch: string): boolean {
+  return isAlpha(ch) || isDigit(ch);
+}
+
+function runLexer(code: string, cfg: LexerConfig): { phase: PhaseResult; tokens: Token[] } {
+  const tokens: Token[] = [];
+  const errors: string[] = [];
+  let pos = 0;
+  let line = 1;
+  let col = 1;
+  const n = code.length;
+
+  const peek = (offset = 0): string => (pos + offset < n ? code[pos + offset] : '');
+  const advance = (): string => {
+    const ch = code[pos];
+    pos += 1;
+    if (ch === '\n') {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+    return ch;
+  };
+  const addToken = (token_type: string, lexeme: string, tokLine: number, tokCol: number) => {
+    tokens.push({ token_type, lexeme, line: tokLine, column: tokCol });
+  };
+
+  while (pos < n) {
+    const tokLine = line;
+    const tokCol = col;
+    const ch = peek();
+
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      advance();
+      continue;
+    }
+
+    if (cfg.allowPreprocessor && ch === '#') {
+      const start = pos;
+      while (pos < n) {
+        if (peek() === '\\' && (peek(1) === '\n' || (peek(1) === '\r' && peek(2) === '\n'))) {
+          advance();
+          if (peek() === '\r') advance();
+          if (peek() === '\n') advance();
+          continue;
+        }
+        if (peek() === '\n') break;
+        advance();
+      }
+      addToken('PREPROCESSOR', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (ch === '/' && peek(1) === '/') {
+      const start = pos;
+      while (pos < n && peek() !== '\n') advance();
+      addToken('COMMENT', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (ch === '/' && peek(1) === '*') {
+      const start = pos;
+      advance();
+      advance();
+      let closed = false;
+      while (pos < n - 1) {
+        if (peek() === '*' && peek(1) === '/') {
+          advance();
+          advance();
+          closed = true;
+          break;
+        }
+        advance();
+      }
+      if (!closed) {
+        while (pos < n) advance();
+        errors.push(`Line ${tokLine}, Col ${tokCol}: Unterminated block comment`);
+      }
+      addToken('COMMENT', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    // Java text blocks """..."""
+    if (cfg.allowTextBlocks && ch === '"' && peek(1) === '"' && peek(2) === '"') {
+      const start = pos;
+      advance();
+      advance();
+      advance();
+      let closed = false;
+      while (pos < n) {
+        if (peek() === '\\') {
+          advance();
+          if (pos < n) advance();
+        } else if (peek() === '"' && peek(1) === '"' && peek(2) === '"') {
+          advance();
+          advance();
+          advance();
+          closed = true;
+          break;
+        } else {
+          advance();
+        }
+      }
+      if (!closed) errors.push(`Line ${tokLine}, Col ${tokCol}: Unterminated text block`);
+      addToken('STRING', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    // C++ raw strings R"delim(...)delim"
+    if (cfg.allowRawStrings && ch === 'R' && peek(1) === '"') {
+      const start = pos;
+      advance();
+      advance();
+      let delim = '';
+      while (pos < n && peek() !== '(' && peek() !== '\n' && delim.length < 16) {
+        delim += advance();
+      }
+      if (peek() === '(') {
+        advance();
+        const endSeq = `)${delim}"`;
+        let closed = false;
+        while (pos < n) {
+          if (code.startsWith(endSeq, pos)) {
+            for (let i = 0; i < endSeq.length; i += 1) advance();
+            closed = true;
+            break;
+          }
+          advance();
+        }
+        if (!closed) errors.push(`Line ${tokLine}, Col ${tokCol}: Unterminated raw string literal`);
+        addToken('STRING', code.slice(start, pos), tokLine, tokCol);
+        continue;
+      }
+    }
+
+    if (ch === '"') {
+      const start = pos;
+      advance();
+      let closed = false;
+      while (pos < n) {
+        if (peek() === '\\') {
+          advance();
+          if (pos < n) advance();
+        } else if (peek() === '"') {
+          advance();
+          closed = true;
+          break;
+        } else if (peek() === '\n') {
+          break;
+        } else {
+          advance();
+        }
+      }
+      if (!closed) errors.push(`Line ${tokLine}, Col ${tokCol}: Unterminated string literal`);
+      addToken('STRING', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (ch === "'") {
+      const start = pos;
+      advance();
+      while (pos < n) {
+        if (peek() === '\\') {
+          advance();
+          if (pos < n) advance();
+        } else if (peek() === "'" || peek() === '\n') {
+          break;
+        } else {
+          advance();
+        }
+      }
+      if (pos < n && peek() === "'") {
+        advance();
+      } else {
+        errors.push(`Line ${tokLine}, Col ${tokCol}: Unterminated char literal`);
+      }
+      addToken('CHAR', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (cfg.allowAnnotations && ch === '@') {
+      const start = pos;
+      advance();
+      while (pos < n && (isAlnum(peek()) || peek() === '_' || peek() === '.')) advance();
+      addToken('ANNOTATION', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (isDigit(ch) || (ch === '.' && isDigit(peek(1)))) {
+      const start = pos;
+      let isFloat = false;
+      const isSep = () => peek() === '_' || (cfg.allowDigitQuoteSep && peek() === "'");
+
+      if (ch === '0' && (peek(1) === 'x' || peek(1) === 'X')) {
+        advance();
+        advance();
+        while (pos < n && ('0123456789abcdefABCDEF'.includes(peek()) || isSep())) advance();
+      } else if (ch === '0' && (peek(1) === 'b' || peek(1) === 'B')) {
+        advance();
+        advance();
+        while (pos < n && (peek() === '0' || peek() === '1' || isSep())) advance();
+      } else {
+        while (pos < n && (isDigit(peek()) || isSep())) advance();
+        if (pos < n && peek() === '.' && peek(1) !== '.') {
+          isFloat = true;
+          advance();
+          while (pos < n && (isDigit(peek()) || isSep())) advance();
+        }
+        if (pos < n && (peek() === 'e' || peek() === 'E')) {
+          isFloat = true;
+          advance();
+          if (pos < n && (peek() === '+' || peek() === '-')) advance();
+          while (pos < n && (isDigit(peek()) || isSep())) advance();
+        }
+      }
+      while (pos < n && 'uUlLfFdD'.includes(peek())) {
+        if ('fFdD'.includes(peek())) isFloat = true;
+        advance();
+      }
+      addToken(isFloat ? 'FLOAT' : 'INTEGER', code.slice(start, pos), tokLine, tokCol);
+      continue;
+    }
+
+    if (isAlpha(ch) || ch === '_' || (cfg.allowDollarId && ch === '$')) {
+      const start = pos;
+      while (pos < n && (isAlnum(peek()) || peek() === '_' || (cfg.allowDollarId && peek() === '$'))) {
+        advance();
+      }
+      const lexeme = code.slice(start, pos);
+      const ttype = cfg.keywords.has(lexeme) ? 'KEYWORD' : 'IDENTIFIER';
+      addToken(ttype, lexeme, tokLine, tokCol);
+      continue;
+    }
+
+    const three = ch + peek(1) + peek(2);
+    if (THREE_CHAR_OPS.has(three)) {
+      advance();
+      advance();
+      advance();
+      addToken(three === '...' ? 'SEPARATOR' : 'OPERATOR', three, tokLine, tokCol);
+      continue;
+    }
+
+    const two = ch + peek(1);
+    if (TWO_CHAR_OPS.has(two)) {
+      advance();
+      advance();
+      addToken('OPERATOR', two, tokLine, tokCol);
+      continue;
+    }
+
+    if ('+-*/%=<>!&|^~?'.includes(ch)) {
+      advance();
+      addToken('OPERATOR', ch, tokLine, tokCol);
+      continue;
+    }
+
+    if (ch === '.') {
+      advance();
+      addToken(cfg.language === 'java' ? 'SEPARATOR' : 'OPERATOR', ch, tokLine, tokCol);
+      continue;
+    }
+
+    if ('(){}[];,:'.includes(ch)) {
+      advance();
+      addToken('SEPARATOR', ch, tokLine, tokCol);
+      continue;
+    }
+
+    errors.push(`Line ${tokLine}, Col ${tokCol}: Unexpected character '${ch}'`);
+    advance();
+  }
+
+  return {
+    tokens,
+    phase: {
+      phase_number: 1,
+      phase_name: 'Lexical Analysis',
+      success: errors.length === 0,
+      description: `Scanned ${code.length} characters, produced ${tokens.length} tokens`,
+      result: tokens,
+      explanation: '',
+      errors,
+    },
+  };
+}
+
+function checkBalancedDelimiters(tokens: Token[]): SyntaxErrorDetail[] {
+  const errs: SyntaxErrorDetail[] = [];
+  const stack: Array<{ ch: string; line: number; col: number }> = [];
+  const pairs: Record<string, string> = { '(': ')', '{': '}', '[': ']' };
+  const closeToOpen: Record<string, string> = { ')': '(', '}': '{', ']': '[' };
+
+  for (const tok of tokens) {
+    if (tok.token_type !== 'SEPARATOR') continue;
+    if (tok.lexeme in pairs) {
+      stack.push({ ch: tok.lexeme, line: tok.line, col: tok.column });
+    } else if (tok.lexeme in closeToOpen) {
+      const expectedOpen = closeToOpen[tok.lexeme];
+      if (stack.length === 0) {
+        errs.push({
+          line: tok.line,
+          column: tok.column,
+          message: `Unmatched closing '${tok.lexeme}' with no corresponding '${expectedOpen}'`,
+        });
+      } else {
+        const top = stack[stack.length - 1];
+        if (top.ch !== expectedOpen) {
+          errs.push({
+            line: tok.line,
+            column: tok.column,
+            message: `Mismatched delimiter '${tok.lexeme}': expected '${pairs[top.ch]}' to close '${top.ch}' opened at line ${top.line}, col ${top.col}`,
+          });
+        } else {
+          stack.pop();
+        }
+      }
+    }
+  }
+
+  for (const unclosed of stack) {
+    errs.push({
+      line: unclosed.line,
+      column: unclosed.col,
+      message: `Unclosed '${unclosed.ch}' opened at line ${unclosed.line}, col ${unclosed.col}`,
+    });
+  }
+  return errs;
+}
+
+function parseIntLit(lexeme: string): number {
+  const cleaned = lexeme.replace(/[uUlL]+$/, '').replaceAll('_', '').replaceAll("'", '');
+  if (!cleaned) return 0;
+  if (/^0[xX]/.test(cleaned)) {
+    const v = Number.parseInt(cleaned.slice(2), 16);
+    return Number.isNaN(v) ? 0 : v;
+  }
+  if (/^0[bB]/.test(cleaned)) {
+    const v = Number.parseInt(cleaned.slice(2), 2);
+    return Number.isNaN(v) ? 0 : v;
+  }
+  if (/^0[0-7]+$/.test(cleaned)) {
+    const v = Number.parseInt(cleaned, 8);
+    return Number.isNaN(v) ? 0 : v;
+  }
+  const v = Number.parseInt(cleaned, 10);
+  return Number.isNaN(v) ? 0 : v;
+}
+
+function parseFloatLit(lexeme: string): number {
+  const cleaned = lexeme.replace(/[fFdDlL]+$/, '').replaceAll('_', '').replaceAll("'", '');
+  const v = Number.parseFloat(cleaned);
+  return Number.isNaN(v) ? 0.0 : v;
+}
+
+// ============================================================================
+// SECTION 2: INTERNAL AST & PHASE 2 SYNTAX ANALYSIS (NO PARSE TREE OUTPUT)
+// ============================================================================
+
+type LangId = 'c' | 'cpp' | 'java';
+
+interface AstProgram {
+  type: 'Program';
+  language: LangId;
+  macros: Array<{ name: string; line: number }>;
+  headers: string[];
+  namespaces: string[];
+  declarations: AstNode[];
+}
+
+const SIZE_SIGN_SPECIFIERS = new Set(['signed', 'unsigned', 'short', 'long']);
+
+const C_PRIMITIVE_TYPES = new Set([
+  'void', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
+  'bool', '_Bool', 'size_t', 'ssize_t', 'ptrdiff_t', 'int8_t', 'int16_t', 'int32_t',
+  'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'FILE',
+]);
+
+const CPP_PRIMITIVE_TYPES = new Set([
+  ...C_PRIMITIVE_TYPES,
+  'auto', 'wchar_t', 'char8_t', 'char16_t', 'char32_t',
+]);
+
+const JAVA_PRIMITIVE_TYPES = new Set([
+  'void', 'boolean', 'byte', 'short', 'char', 'int', 'long', 'float', 'double', 'var',
+]);
+
+const C_TYPE_KEYWORDS = C_PRIMITIVE_TYPES;
+
+const CPP_EXTRA_TYPE_KEYWORDS = new Set([
+  'auto', 'wchar_t', 'char8_t', 'char16_t', 'char32_t', 'string', 'vector', 'map',
+  'unordered_map', 'set', 'unordered_set', 'stack', 'queue', 'priority_queue',
+  'deque', 'list', 'pair', 'tuple', 'array', 'bitset', 'shared_ptr', 'unique_ptr',
+  'weak_ptr', 'optional', 'variant', 'ifstream', 'ofstream', 'fstream', 'stringstream',
+]);
+
+const JAVA_TYPE_KEYWORDS = new Set([
+  'void', 'boolean', 'byte', 'short', 'char', 'int', 'long', 'float', 'double',
+  'var', 'String', 'Object', 'Integer', 'Long', 'Double', 'Float', 'Boolean',
+  'Character', 'Byte', 'Short', 'List', 'ArrayList', 'LinkedList', 'Map', 'HashMap',
+  'TreeMap', 'LinkedHashMap', 'Set', 'HashSet', 'TreeSet', 'Stack', 'Queue',
+  'Deque', 'ArrayDeque', 'PriorityQueue', 'Arrays', 'Collections', 'Scanner',
+  'StringBuilder', 'StringBuffer', 'Math', 'System', 'Exception', 'RuntimeException',
+]);
+
+const C_MODIFIERS = new Set([
+  'const', 'volatile', 'restrict', 'static', 'extern', 'inline', 'register', 'auto',
+]);
+
+const CPP_MODIFIERS = new Set([
+  'const', 'volatile', 'static', 'extern', 'inline', 'constexpr', 'consteval',
+  'mutable', 'virtual', 'explicit', 'friend', 'thread_local', 'typename',
+]);
+
+const JAVA_MODIFIERS = new Set([
+  'public', 'private', 'protected', 'static', 'final', 'abstract', 'synchronized',
+  'volatile', 'transient', 'native', 'strictfp', 'default', 'sealed', 'non-sealed',
+]);
+
+const EXPR_OP_PRECEDENCE: Record<string, number> = {
+  '=': 1, '+=': 1, '-=': 1, '*=': 1, '/=': 1, '%=': 1, '&=': 1, '|=': 1, '^=': 1, '<<=': 1, '>>=': 1,
+  '?': 2,
+  '||': 3,
+  '&&': 4,
+  '|': 5,
+  '^': 6,
+  '&': 7,
+  '==': 8, '!=': 8,
+  '<': 9, '>': 9, '<=': 9, '>=': 9, '<=>': 9, 'instanceof': 9,
+  '<<': 10, '>>': 10, '>>>': 10,
+  '+': 11, '-': 11,
+  '*': 12, '/': 12, '%': 12,
+};
+
+const ASSIGNMENT_OPS = new Set([
+  '=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=',
+]);
+
+class UnifiedParser {
+  private language: LangId;
+  private tokens: Token[];
+  private pos = 0;
+  private errors: SyntaxErrorDetail[] = [];
+  private constructs = new Set<string>();
+  private knownTypes = new Set<string>();
+  private macros: Array<{ name: string; line: number }> = [];
+  private headers: string[] = [];
+  private namespaces: string[] = [];
+  private counts = {
+    functions: 0,
+    classes_or_structs: 0,
+    declarations: 0,
+    control_flow_statements: 0,
+    total_statements: 0,
+  };
+  private hasEntryPoint = false;
+  private semicolonErrors = 0;
+
+  constructor(language: LangId, rawTokens: Token[]) {
+    this.language = language;
+    this.tokens = rawTokens.filter(
+      (t) => t.token_type !== 'COMMENT' && t.token_type !== 'PREPROCESSOR'
+    );
+
+    // Pre-register known built-in & standard library types
+    if (language === 'c') {
+      for (const kw of C_TYPE_KEYWORDS) this.knownTypes.add(kw);
+    } else if (language === 'cpp') {
+      for (const kw of C_TYPE_KEYWORDS) this.knownTypes.add(kw);
+      for (const kw of CPP_EXTRA_TYPE_KEYWORDS) this.knownTypes.add(kw);
+    } else {
+      for (const kw of JAVA_TYPE_KEYWORDS) this.knownTypes.add(kw);
+    }
+
+    // Collect preprocessor headers & #define macros (C / C++)
+    for (const t of rawTokens) {
+      if (t.token_type === 'PREPROCESSOR') {
+        this.constructs.add('Preprocessor Directives');
+        const incMatch = t.lexeme.match(/^#\s*include\s*[<"]([^>"]+)[>"]/);
+        if (incMatch) {
+          this.headers.push(incMatch[1]);
+        }
+        const defMatch = t.lexeme.match(/^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        if (defMatch) {
+          this.macros.push({ name: defMatch[1], line: t.line });
+        }
+      }
+    }
+
+    // Pre-scan user-defined struct/class/enum/interface/typedef names so pointer/var declarations parse cleanly
+    for (let i = 0; i < this.tokens.length - 1; i += 1) {
+      const cur = this.tokens[i];
+      const nxt = this.tokens[i + 1];
+      if (
+        (cur.lexeme === 'struct' ||
+          cur.lexeme === 'union' ||
+          cur.lexeme === 'enum' ||
+          cur.lexeme === 'class' ||
+          cur.lexeme === 'interface' ||
+          cur.lexeme === 'record') &&
+        nxt.token_type === 'IDENTIFIER'
+      ) {
+        this.knownTypes.add(nxt.lexeme);
+      } else if (cur.lexeme === 'enum' && nxt.lexeme === 'class' && i + 2 < this.tokens.length) {
+        const nameTok = this.tokens[i + 2];
+        if (nameTok.token_type === 'IDENTIFIER') this.knownTypes.add(nameTok.lexeme);
+      } else if (cur.lexeme === 'using' && nxt.token_type === 'IDENTIFIER' && i + 2 < this.tokens.length && this.tokens[i + 2].lexeme === '=') {
+        this.knownTypes.add(nxt.lexeme);
+      }
+    }
+  }
+
+  private isAtEnd(): boolean {
+    return this.pos >= this.tokens.length;
+  }
+
+  private peek(offset = 0): Token | null {
+    const idx = this.pos + offset;
+    return idx >= 0 && idx < this.tokens.length ? this.tokens[idx] : null;
+  }
+
+  private prev(): Token | null {
+    return this.pos > 0 ? this.tokens[this.pos - 1] : null;
+  }
+
+  private advance(): Token | null {
+    if (this.pos < this.tokens.length) {
+      const t = this.tokens[this.pos];
+      this.pos += 1;
+      return t;
+    }
+    return null;
+  }
+
+  private check(lexeme: string, offset = 0): boolean {
+    const t = this.peek(offset);
+    return t !== null && t.lexeme === lexeme;
+  }
+
+  private match(...lexemes: string[]): Token | null {
+    const t = this.peek();
+    if (t && lexemes.includes(t.lexeme)) {
+      return this.advance();
+    }
+    return null;
+  }
+
+  private addError(tok: Token | null, message: string) {
+    const fallback = this.prev() ?? this.tokens[this.tokens.length - 1];
+    const line = tok ? tok.line : fallback ? fallback.line : 1;
+    const column = tok ? tok.column : fallback ? fallback.column : 1;
+    // Deduplicate identical line+message
+    if (!this.errors.some((e) => e.line === line && e.message === message)) {
+      this.errors.push({ line, column, message });
+    }
+  }
+
+  private expect(lexeme: string, message?: string): Token | null {
+    const t = this.peek();
+    if (t && t.lexeme === lexeme) {
+      return this.advance();
+    }
+    if (lexeme === ';') this.semicolonErrors += 1;
+    this.addError(t, message || `Expected '${lexeme}'${t ? ` before '${t.lexeme}'` : ' at end of input'}`);
+    return null;
+  }
+
+  private synchronize(stopAt: string[] = [';', '}']) {
+    let safety = 0;
+    while (!this.isAtEnd() && safety < 5000) {
+      safety += 1;
+      const t = this.peek();
+      if (!t) break;
+      if (stopAt.includes(t.lexeme)) {
+        if (t.lexeme === ';') this.advance();
+        return;
+      }
+      if (t.lexeme === '{') return;
+      this.advance();
+    }
+  }
+
+  private isModifier(lex: string): boolean {
+    if (this.language === 'c') return C_MODIFIERS.has(lex);
+    if (this.language === 'cpp') return CPP_MODIFIERS.has(lex);
+    return JAVA_MODIFIERS.has(lex);
+  }
+
+  private isBuiltinTypeKeyword(lex: string): boolean {
+    if (this.language === 'c') return C_TYPE_KEYWORDS.has(lex);
+    if (this.language === 'cpp') return C_TYPE_KEYWORDS.has(lex) || CPP_EXTRA_TYPE_KEYWORDS.has(lex);
+    return JAVA_TYPE_KEYWORDS.has(lex);
+  }
+
+  private skipAnnotations() {
+    while (!this.isAtEnd() && this.peek()?.token_type === 'ANNOTATION') {
+      this.constructs.add('Annotations');
+      this.advance();
+      if (this.check('(')) {
+        this.skipBalanced('(', ')');
+      }
+    }
+  }
+
+  private skipBalanced(openLex: string, closeLex: string): string {
+    const parts: string[] = [];
+    if (!this.check(openLex)) return '';
+    this.advance();
+    parts.push(openLex);
+    let depth = 1;
+    while (!this.isAtEnd() && depth > 0) {
+      const t = this.advance();
+      if (!t) break;
+      parts.push(t.lexeme);
+      if (t.lexeme === openLex) depth += 1;
+      else if (t.lexeme === closeLex) depth -= 1;
+    }
+    return parts.join(' ');
+  }
+
+  private skipTemplateArgs(): string {
+    if (!this.check('<')) return '';
+    const savePos = this.pos;
+    this.advance();
+    let depth = 1;
+    const parts = ['<'];
+    while (!this.isAtEnd() && depth > 0 && parts.length < 80) {
+      const t = this.advance();
+      if (!t) break;
+      if (t.lexeme === ';' || t.lexeme === '{' || t.lexeme === '}') {
+        this.pos = savePos;
+        return '';
+      }
+      parts.push(t.lexeme);
+      if (t.lexeme === '<') depth += 1;
+      else if (t.lexeme === '>') depth -= 1;
+      else if (t.lexeme === '>>') depth -= 2;
+      else if (t.lexeme === '>>>') depth -= 3;
+    }
+    if (depth > 0) {
+      this.pos = savePos;
+      return '';
+    }
+    return parts.join('');
+  }
+
+  private looksLikeTemplateArgs(startIdx: number): boolean {
+    let i = startIdx;
+    if (i >= this.tokens.length || this.tokens[i].lexeme !== '<') return false;
+    let depth = 0;
+    let steps = 0;
+    while (i < this.tokens.length && steps < 60) {
+      const lex = this.tokens[i].lexeme;
+      if (lex === '<') depth += 1;
+      else if (lex === '>') {
+        depth -= 1;
+        if (depth <= 0) return true;
+      } else if (lex === '>>') {
+        depth -= 2;
+        if (depth <= 0) return true;
+      } else if (lex === ';' || lex === '{' || lex === '}' || lex === '=') {
+        return false;
+      }
+      i += 1;
+      steps += 1;
+    }
+    return false;
+  }
+
+  private isPrimitiveTypeKeyword(lex: string): boolean {
+    if (this.language === 'c') return C_PRIMITIVE_TYPES.has(lex);
+    if (this.language === 'cpp') return CPP_PRIMITIVE_TYPES.has(lex);
+    return JAVA_PRIMITIVE_TYPES.has(lex);
+  }
+
+  private looksLikeDeclarationStart(): boolean {
+    let i = this.pos;
+    while (i < this.tokens.length && this.tokens[i].token_type === 'ANNOTATION') {
+      i += 1;
+      if (i < this.tokens.length && this.tokens[i].lexeme === '(') {
+        let d = 1;
+        i += 1;
+        while (i < this.tokens.length && d > 0) {
+          if (this.tokens[i].lexeme === '(') d += 1;
+          else if (this.tokens[i].lexeme === ')') d -= 1;
+          i += 1;
+        }
+      }
+    }
+    if (i >= this.tokens.length) return false;
+    const first = this.tokens[i];
+    if (
+      first.lexeme === 'typedef' ||
+      first.lexeme === 'using' ||
+      first.lexeme === 'struct' ||
+      first.lexeme === 'union' ||
+      first.lexeme === 'enum' ||
+      first.lexeme === 'class' ||
+      first.lexeme === 'template'
+    ) {
+      return true;
+    }
+    while (i < this.tokens.length && this.isModifier(this.tokens[i].lexeme)) {
+      i += 1;
+    }
+    if (i >= this.tokens.length) return false;
+    const t = this.tokens[i];
+    if (this.isPrimitiveTypeKeyword(t.lexeme)) return true;
+
+    // Qualified, library, or custom type followed by identifier, *, &, []
+    if (t.token_type === 'IDENTIFIER' || this.knownTypes.has(t.lexeme)) {
+      let j = i + 1;
+      while (
+        j + 1 < this.tokens.length &&
+        (this.tokens[j].lexeme === '::' || (this.language === 'java' && this.tokens[j].lexeme === '.'))
+      ) {
+        j += 2;
+      }
+      if (j < this.tokens.length && this.tokens[j].lexeme === '<' && this.looksLikeTemplateArgs(j)) {
+        let d = 0;
+        while (j < this.tokens.length) {
+          if (this.tokens[j].lexeme === '<') d += 1;
+          else if (this.tokens[j].lexeme === '>') d -= 1;
+          else if (this.tokens[j].lexeme === '>>') d -= 2;
+          else if (this.tokens[j].lexeme === '>>>') d -= 3;
+          j += 1;
+          if (d <= 0) break;
+        }
+        while (j + 1 < this.tokens.length && this.tokens[j].lexeme === '::') {
+          j += 2;
+        }
+      }
+      // Array type brackets e.g. int[] or Node[] in Java
+      while (j + 1 < this.tokens.length && this.tokens[j].lexeme === '[' && this.tokens[j + 1].lexeme === ']') {
+        j += 2;
+      }
+      if (j >= this.tokens.length) return false;
+      const after = this.tokens[j];
+      // e.g., Node head; or vector<int> v; or String[] args;
+      if (after.token_type === 'IDENTIFIER') return true;
+      // e.g., Node* cur; or string& s;
+      if (
+        (after.lexeme === '*' || after.lexeme === '&' || after.lexeme === '&&') &&
+        this.knownTypes.has(t.lexeme) &&
+        j + 1 < this.tokens.length &&
+        (this.tokens[j + 1].token_type === 'IDENTIFIER' || this.tokens[j + 1].lexeme === '*')
+      ) {
+        return true;
+      }
+      // Function pointer declaration: Type (*fp)(...)
+      if (
+        this.knownTypes.has(t.lexeme) &&
+        after.lexeme === '(' &&
+        j + 1 < this.tokens.length &&
+        this.tokens[j + 1].lexeme === '*'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private parseTypeSpec(): string {
+    const parts: string[] = [];
+    let hasSizeSign = false;
+
+    while (!this.isAtEnd()) {
+      const t = this.peek();
+      if (!t) break;
+
+      if (this.isModifier(t.lexeme)) {
+        parts.push(this.advance()!.lexeme);
+        continue;
+      }
+      if (SIZE_SIGN_SPECIFIERS.has(t.lexeme)) {
+        parts.push(this.advance()!.lexeme);
+        hasSizeSign = true;
+        continue;
+      }
+      if (t.lexeme === 'struct' || t.lexeme === 'union' || t.lexeme === 'enum' || t.lexeme === 'class') {
+        if (hasSizeSign) break;
+        parts.push(this.advance()!.lexeme);
+        if (this.check('class')) parts.push(this.advance()!.lexeme);
+        if (this.peek()?.token_type === 'IDENTIFIER') {
+          const name = this.advance()!.lexeme;
+          this.knownTypes.add(name);
+          parts.push(name);
+        }
+        if (this.check('<') && this.looksLikeTemplateArgs(this.pos)) {
+          const tpl = this.skipTemplateArgs();
+          if (tpl) parts.push(tpl);
+        }
+        break;
+      }
+      if (this.isBuiltinTypeKeyword(t.lexeme)) {
+        parts.push(this.advance()!.lexeme);
+        while (this.check('::') || (this.language === 'java' && this.check('.'))) {
+          const sep = this.advance()!.lexeme;
+          if (this.peek()?.token_type === 'IDENTIFIER') {
+            parts[parts.length - 1] = `${parts[parts.length - 1]}${sep}${this.advance()!.lexeme}`;
+          }
+        }
+        if (this.check('<') && this.looksLikeTemplateArgs(this.pos)) {
+          const tpl = this.skipTemplateArgs();
+          if (tpl) {
+            parts.push(tpl);
+            this.constructs.add(this.language === 'java' ? 'Generics' : 'Templates / STL');
+          }
+        }
+        break;
+      }
+      if (t.token_type === 'IDENTIFIER') {
+        if (hasSizeSign) break;
+        parts.push(this.advance()!.lexeme);
+        while (this.check('::') || (this.language === 'java' && this.check('.'))) {
+          const sep = this.advance()!.lexeme;
+          if (this.peek()?.token_type === 'IDENTIFIER') {
+            parts[parts.length - 1] = `${parts[parts.length - 1]}${sep}${this.advance()!.lexeme}`;
+          }
+        }
+        if (this.check('<') && this.looksLikeTemplateArgs(this.pos)) {
+          const tpl = this.skipTemplateArgs();
+          if (tpl) {
+            parts.push(tpl);
+            this.constructs.add(this.language === 'java' ? 'Generics' : 'Templates / STL');
+          }
+        }
+        break;
+      }
+      break;
+    }
+
+    // Consume pointer/reference suffixes & post-const
+    while (!this.isAtEnd()) {
+      const t = this.peek();
+      if (!t) break;
+      if (t.lexeme === '*' || t.lexeme === '&' || t.lexeme === '&&') {
+        const op = this.advance()!.lexeme;
+        parts.push(op);
+        if (op.includes('*')) this.constructs.add('Pointers');
+        if (op.includes('&')) this.constructs.add('References');
+      } else if (t.lexeme === 'const' || t.lexeme === 'volatile' || t.lexeme === 'restrict') {
+        parts.push(this.advance()!.lexeme);
+      } else if (this.language === 'java' && this.check('[') && this.peek(1)?.lexeme === ']') {
+        this.advance();
+        this.advance();
+        parts.push('[]');
+        this.constructs.add('Arrays');
+      } else {
+        break;
+      }
+    }
+
+    // Handle trailing ::member type after template e.g. std::vector<int>::iterator
+    while (this.check('::') && this.peek(1)?.token_type === 'IDENTIFIER') {
+      this.advance();
+      parts.push(`::${this.advance()!.lexeme}`);
+    }
+
+    return parts.join(' ').replace(/\s+([*&])/g, '$1') || 'int';
+  }
+
+  parse(): { ast: AstProgram; analysis: SyntaxAnalysisResult } {
+    const declarations: AstNode[] = [];
+
+    while (!this.isAtEnd()) {
+      const startPos = this.pos;
+      try {
+        const item = this.parseTopLevel();
+        if (item) {
+          if (Array.isArray(item)) {
+            declarations.push(...item);
+          } else {
+            declarations.push(item);
+          }
+        }
+      } catch {
+        this.synchronize([';', '}']);
+      }
+      if (this.pos === startPos && !this.isAtEnd()) {
+        const bad = this.advance();
+        this.addError(bad, `Unexpected token '${bad?.lexeme}' at top level`);
+      }
+    }
+
+    if (this.tokens.length === 0 && declarations.length === 0) {
+      this.addError(null, 'No top-level declarations or statements found');
+    }
+
+    const delimiterErrors = checkBalancedDelimiters(this.tokens);
+    for (const derr of delimiterErrors) {
+      this.addError({ line: derr.line, column: derr.column, token_type: 'SEPARATOR', lexeme: '' }, derr.message);
+    }
+
+    const valid = this.errors.length === 0;
+    const validations: SyntaxValidationCheck[] = [
+      {
+        check: 'Balanced Delimiters ((), {}, [])',
+        passed: delimiterErrors.length === 0,
+        detail:
+          delimiterErrors.length === 0
+            ? 'All parentheses, braces, and brackets are properly paired and closed.'
+            : `${delimiterErrors.length} delimiter mismatch/unclosed issue(s) detected.`,
+      },
+      {
+        check: 'Statement Terminators & Block Structure',
+        passed: this.semicolonErrors === 0 && delimiterErrors.length === 0,
+        detail:
+          this.semicolonErrors === 0
+            ? 'Statement terminators (;) and compound block boundaries validated.'
+            : `${this.semicolonErrors} missing or misplaced statement terminator(s).`,
+      },
+      {
+        check: `${this.language === 'cpp' ? 'C++' : this.language.toUpperCase()} Top-Level Grammar`,
+        passed: declarations.length > 0,
+        detail:
+          this.tokens.length === 0
+            ? 'Source file contains no executable tokens.'
+            : `Parsed ${this.counts.functions} function(s)/method(s), ${this.counts.classes_or_structs} type definition(s), and ${this.counts.declarations} declaration(s).`,
+      },
+      {
+        check: 'Program Entry Point Presence',
+        passed: true,
+        detail: this.hasEntryPoint
+          ? `Valid ${this.language === 'java' ? 'main(String[] args)' : 'main()'} entry point detected.`
+          : 'No main() entry point found (valid for library/header/module unit).',
+      },
+    ];
+
+    const ast: AstProgram = {
+      type: 'Program',
+      language: this.language,
+      macros: this.macros,
+      headers: this.headers,
+      namespaces: this.namespaces,
+      declarations,
+    };
+
+    const analysis: SyntaxAnalysisResult = {
+      status: valid ? 'valid' : 'invalid',
+      summary: { ...this.counts },
+      constructs: Array.from(this.constructs),
+      validations,
+      syntax_errors: this.errors,
+    };
+
+    return { ast, analysis };
+  }
+
+  private parseTopLevel(): AstNode | AstNode[] | null {
+    this.skipAnnotations();
+    const t = this.peek();
+    if (!t) return null;
+
+    if (t.lexeme === ';') {
+      this.advance();
+      return null;
+    }
+    if (t.lexeme === '}') {
+      this.addError(t, "Unexpected closing brace '}' at top level");
+      this.advance();
+      return null;
+    }
+
+    // Java package / import
+    if (this.language === 'java' && (t.lexeme === 'package' || t.lexeme === 'import')) {
+      const kw = this.advance()!.lexeme;
+      this.constructs.add(kw === 'package' ? 'Package Declaration' : 'Import Declarations');
+      const parts: string[] = [];
+      while (!this.isAtEnd() && !this.check(';') && !this.check('{')) {
+        parts.push(this.advance()!.lexeme);
+      }
+      this.expect(';', `Expected ';' after ${kw} statement`);
+      const name = parts.join('');
+      if (kw === 'import') this.headers.push(name);
+      return { type: kw === 'package' ? 'PackageDecl' : 'ImportDecl', name, line: t.line };
+    }
+
+    // C++ namespace / using
+    if (this.language === 'cpp' && t.lexeme === 'namespace') {
+      this.advance();
+      this.constructs.add('Namespaces');
+      let nsName = 'anonymous';
+      if (this.peek()?.token_type === 'IDENTIFIER') nsName = this.advance()!.lexeme;
+      this.namespaces.push(nsName);
+      if (this.check('{')) {
+        this.advance();
+        const body: AstNode[] = [];
+        while (!this.isAtEnd() && !this.check('}')) {
+          const sp = this.pos;
+          const item = this.parseTopLevel();
+          if (item) {
+            if (Array.isArray(item)) body.push(...item);
+            else body.push(item);
+          }
+          if (this.pos === sp) this.advance();
+        }
+        this.expect('}', `Expected '}' to close namespace '${nsName}'`);
+        return { type: 'NamespaceDecl', name: nsName, body, line: t.line };
+      }
+      this.synchronize([';']);
+      return null;
+    }
+
+    if ((this.language === 'cpp' || this.language === 'c') && t.lexeme === 'using') {
+      this.advance();
+      if (this.check('namespace')) {
+        this.advance();
+        this.constructs.add('Namespaces');
+        const nsParts: string[] = [];
+        while (!this.isAtEnd() && !this.check(';')) nsParts.push(this.advance()!.lexeme);
+        this.expect(';', "Expected ';' after using namespace directive");
+        const ns = nsParts.join('');
+        this.namespaces.push(ns);
+        return { type: 'UsingNamespace', name: ns, line: t.line };
+      }
+      const aliasName = this.peek()?.token_type === 'IDENTIFIER' ? this.advance()!.lexeme : 'alias';
+      this.knownTypes.add(aliasName);
+      this.constructs.add('Type Aliases');
+      while (!this.isAtEnd() && !this.check(';')) this.advance();
+      this.expect(';', "Expected ';' after using declaration");
+      return { type: 'TypedefDecl', name: aliasName, target_type: 'alias', line: t.line };
+    }
+
+    // C++ template<...> prefix
+    if (this.language === 'cpp' && t.lexeme === 'template') {
+      this.advance();
+      this.constructs.add('Templates / STL');
+      const tplParams: string[] = [];
+      if (this.check('<')) {
+        const raw = this.skipTemplateArgs();
+        for (const m of raw.matchAll(/(?:typename|class)\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
+          tplParams.push(m[1]);
+          this.knownTypes.add(m[1]);
+        }
+      }
+      const inner = this.parseTopLevel();
+      if (inner && !Array.isArray(inner)) {
+        inner.template_params = tplParams;
+      }
+      return inner;
+    }
+
+    // typedef
+    if (t.lexeme === 'typedef') {
+      return this.parseTypedef();
+    }
+
+    // struct / union / enum / class / interface / record
+    const savedForMod = this.pos;
+    while (!this.isAtEnd() && this.isModifier(this.peek()!.lexeme)) {
+      this.advance();
+    }
+    const afterMods = this.peek();
+    if (
+      afterMods &&
+      (afterMods.lexeme === 'struct' ||
+        afterMods.lexeme === 'union' ||
+        afterMods.lexeme === 'enum' ||
+        afterMods.lexeme === 'class' ||
+        afterMods.lexeme === 'interface' ||
+        afterMods.lexeme === 'record')
+    ) {
+      // Distinguish `struct Node foo(...)` or `struct Node* head;` from `struct Node { ... };`
+      let look = this.pos + 1;
+      if (afterMods.lexeme === 'enum' && this.tokens[look]?.lexeme === 'class') look += 1;
+      if (this.tokens[look]?.token_type === 'IDENTIFIER') look += 1;
+      if (this.tokens[look]?.lexeme === '<') {
+        let d = 0;
+        while (look < this.tokens.length) {
+          if (this.tokens[look].lexeme === '<') d += 1;
+          else if (this.tokens[look].lexeme === '>') d -= 1;
+          look += 1;
+          if (d <= 0) break;
+        }
+      }
+      const nextLex = this.tokens[look]?.lexeme;
+      if (
+        nextLex === '{' ||
+        nextLex === ':' ||
+        nextLex === 'extends' ||
+        nextLex === 'implements' ||
+        nextLex === 'permits' ||
+        nextLex === ';'
+      ) {
+        this.pos = savedForMod;
+        return this.parseAggregateOrEnum();
+      }
+    }
+    this.pos = savedForMod;
+
+    return this.parseDeclOrFunc();
+  }
+
+  private parseTypedef(): AstNode {
+    const startTok = this.advance()!; // typedef
+    this.constructs.add('Type Aliases');
+    const line = startTok.line;
+
+    if (this.check('struct') || this.check('union') || this.check('enum')) {
+      const rawAgg = this.parseAggregateOrEnum(true);
+      const agg = Array.isArray(rawAgg) ? rawAgg[0] : rawAgg;
+      const aliasNames: string[] = [];
+      while (!this.isAtEnd() && !this.check(';')) {
+        const tk = this.advance()!;
+        if (tk.token_type === 'IDENTIFIER') {
+          aliasNames.push(tk.lexeme);
+          this.knownTypes.add(tk.lexeme);
+        }
+      }
+      this.expect(';', "Expected ';' after typedef declaration");
+      if (aliasNames.length > 0 && (!agg.name || agg.name === 'anonymous')) {
+        agg.name = aliasNames[0];
+      }
+      agg.aliases = aliasNames;
+      return agg;
+    }
+
+    // Regular typedef e.g. typedef long long ll; or typedef int (*Cmp)(const void*, const void*);
+    const collected: Token[] = [];
+    while (!this.isAtEnd() && !this.check(';')) {
+      collected.push(this.advance()!);
+    }
+    this.expect(';', "Expected ';' after typedef");
+    let aliasName = 'alias';
+    const fnPtrIdx = collected.findIndex((x, idx) => x.lexeme === '(' && collected[idx + 1]?.lexeme === '*');
+    if (fnPtrIdx >= 0 && collected[fnPtrIdx + 2]?.token_type === 'IDENTIFIER') {
+      aliasName = collected[fnPtrIdx + 2].lexeme;
+    } else {
+      for (let i = collected.length - 1; i >= 0; i -= 1) {
+        if (collected[i].token_type === 'IDENTIFIER') {
+          aliasName = collected[i].lexeme;
+          break;
+        }
+      }
+    }
+    this.knownTypes.add(aliasName);
+    this.counts.declarations += 1;
+    return { type: 'TypedefDecl', name: aliasName, line };
+  }
+
+  private parseAggregateOrEnum(fromTypedef = false): AstNode | AstNode[] {
+    const startTok = this.peek()!;
+    const modifiers: string[] = [];
+    while (!this.isAtEnd() && this.isModifier(this.peek()!.lexeme)) {
+      modifiers.push(this.advance()!.lexeme);
+    }
+    const kindTok = this.advance()!; // struct/union/enum/class/interface/record
+    let kind = kindTok.lexeme;
+    if (kind === 'enum' && this.check('class')) {
+      this.advance();
+      kind = 'enum';
+    }
+    let name = 'anonymous';
+    if (this.peek()?.token_type === 'IDENTIFIER') {
+      name = this.advance()!.lexeme;
+      this.knownTypes.add(name);
+    }
+    if (this.check('<') && this.looksLikeTemplateArgs(this.pos)) {
+      const tpl = this.skipTemplateArgs();
+      for (const m of tpl.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+        if (!this.isBuiltinTypeKeyword(m[1]) && m[1] !== 'extends' && m[1] !== 'super') {
+          this.knownTypes.add(m[1]);
+        }
+      }
+      this.constructs.add(this.language === 'java' ? 'Generics' : 'Templates / STL');
+    }
+    if (kind === 'record' && this.check('(')) {
+      this.skipBalanced('(', ')');
+    }
+
+    const bases: string[] = [];
+    if (this.language === 'cpp' && this.match(':')) {
+      this.constructs.add('Inheritance');
+      while (!this.isAtEnd() && !this.check('{') && !this.check(';')) {
+        const tk = this.advance()!;
+        if (tk.token_type === 'IDENTIFIER' && !['public', 'private', 'protected', 'virtual'].includes(tk.lexeme)) {
+          bases.push(tk.lexeme);
+        }
+      }
+    } else if (this.language === 'java') {
+      while (this.check('extends') || this.check('implements') || this.check('permits')) {
+        const rel = this.advance()!.lexeme;
+        if (rel === 'extends' || rel === 'implements') this.constructs.add('Inheritance / Interfaces');
+        while (!this.isAtEnd() && !this.check('{') && !this.check('extends') && !this.check('implements') && !this.check('permits')) {
+          const tk = this.advance()!;
+          if (tk.lexeme === '<') {
+            this.pos -= 1;
+            this.skipTemplateArgs();
+          } else if (tk.token_type === 'IDENTIFIER') {
+            bases.push(tk.lexeme);
+          }
+        }
+      }
+    }
+
+    if (kind === 'struct') this.constructs.add('Structs');
+    else if (kind === 'union') this.constructs.add('Unions');
+    else if (kind === 'enum') this.constructs.add('Enums');
+    else if (kind === 'class' || kind === 'record') this.constructs.add('Classes & Objects');
+    else if (kind === 'interface') this.constructs.add('Interfaces');
+
+    // Forward declaration `struct Node;`
+    if (this.check(';')) {
+      if (!fromTypedef) this.advance();
+      this.counts.declarations += 1;
+      return { type: 'ForwardDecl', kind, name, line: startTok.line };
+    }
+
+    this.counts.classes_or_structs += 1;
+
+    if (kind === 'enum') {
+      const enumerators: string[] = [];
+      if (this.match('{')) {
+        while (!this.isAtEnd() && !this.check('}')) {
+          if (this.peek()?.token_type === 'IDENTIFIER') {
+            enumerators.push(this.advance()!.lexeme);
+          }
+          // Skip optional `= expr`, constructor args `(...)`, or Java enum methods after `;`
+          if (this.check(';')) {
+            this.advance();
+            while (!this.isAtEnd() && !this.check('}')) {
+              const member = this.parseClassMember(name);
+              if (member) enumerators.push(...(Array.isArray(member) ? [] : []));
+            }
+            break;
+          }
+          while (!this.isAtEnd() && !this.check(',') && !this.check('}') && !this.check(';')) {
+            if (this.check('(')) this.skipBalanced('(', ')');
+            else if (this.check('{')) this.skipBalanced('{', '}');
+            else this.advance();
+          }
+          this.match(',');
+        }
+        this.expect('}', `Expected '}' to close enum '${name}'`);
+      }
+      if (!fromTypedef && (this.language === 'c' || this.language === 'cpp')) {
+        if (this.check(';')) this.advance();
+      }
+      return { type: 'EnumDecl', name, enumerators, line: startTok.line };
+    }
+
+    const members: AstNode[] = [];
+    if (!this.match('{')) {
+      this.addError(this.peek(), `Expected '{' for ${kind} '${name}'`);
+      return { type: 'ClassDecl', kind, name, bases, members, modifiers, line: startTok.line };
+    }
+
+    while (!this.isAtEnd() && !this.check('}')) {
+      const sp = this.pos;
+      // Access specifiers in C++ (`public:`, `private:`, `protected:`)
+      if (
+        this.language === 'cpp' &&
+        (this.check('public') || this.check('private') || this.check('protected')) &&
+        this.peek(1)?.lexeme === ':'
+      ) {
+        this.advance();
+        this.advance();
+        continue;
+      }
+      // Java static initializer block `static { ... }`
+      if (this.language === 'java' && this.check('static') && this.peek(1)?.lexeme === '{') {
+        this.advance();
+        members.push(this.parseBlock());
+        continue;
+      }
+      const member = this.parseClassMember(name);
+      if (member) {
+        if (Array.isArray(member)) members.push(...member);
+        else members.push(member);
+      }
+      if (this.pos === sp) this.advance();
+    }
+
+    this.expect('}', `Expected '}' to close ${kind} '${name}'`);
+    if (!fromTypedef && (this.language === 'c' || this.language === 'cpp')) {
+      // Optional trailing variables after struct/class definition: `struct Node { ... } head, *tail;`
+      if (this.peek()?.token_type === 'IDENTIFIER' || this.check('*')) {
+        const trailing = this.parseDeclaratorList(`${kind} ${name}`, startTok.line, true);
+        return [{ type: 'ClassDecl', kind, name, bases, members, modifiers, line: startTok.line }, ...trailing];
+      }
+      this.match(';');
+    }
+
+    return { type: 'ClassDecl', kind, name, bases, members, modifiers, line: startTok.line };
+  }
+
+  private parseClassMember(ownerName: string): AstNode | AstNode[] | null {
+    this.skipAnnotations();
+    const t = this.peek();
+    if (!t || t.lexeme === '}') return null;
+    if (t.lexeme === ';') {
+      this.advance();
+      return null;
+    }
+
+    // Nested struct/union/enum/class/interface
+    const save = this.pos;
+    while (!this.isAtEnd() && this.isModifier(this.peek()!.lexeme)) this.advance();
+    const afterMod = this.peek();
+    if (
+      afterMod &&
+      (afterMod.lexeme === 'struct' ||
+        afterMod.lexeme === 'union' ||
+        afterMod.lexeme === 'enum' ||
+        afterMod.lexeme === 'class' ||
+        afterMod.lexeme === 'interface')
+    ) {
+      let look = this.pos + 1;
+      if (afterMod.lexeme === 'enum' && this.tokens[look]?.lexeme === 'class') look += 1;
+      if (this.tokens[look]?.token_type === 'IDENTIFIER') look += 1;
+      if (this.tokens[look]?.lexeme === '<' && this.looksLikeTemplateArgs(look)) {
+        let d = 0;
+        while (look < this.tokens.length) {
+          if (this.tokens[look].lexeme === '<') d += 1;
+          else if (this.tokens[look].lexeme === '>') d -= 1;
+          else if (this.tokens[look].lexeme === '>>') d -= 2;
+          else if (this.tokens[look].lexeme === '>>>') d -= 3;
+          look += 1;
+          if (d <= 0) break;
+        }
+      }
+      if (['{', ':', 'extends', 'implements', 'permits', ';'].includes(this.tokens[look]?.lexeme || '')) {
+        this.pos = save;
+        return this.parseAggregateOrEnum();
+      }
+    }
+    this.pos = save;
+
+    if (this.language === 'cpp' && t.lexeme === 'template') {
+      return this.parseTopLevel();
+    }
+    if (this.language === 'cpp' && t.lexeme === 'using') {
+      return this.parseTopLevel();
+    }
+
+    return this.parseDeclOrFunc(ownerName);
+  }
+
+  private parseDeclOrFunc(ownerClassName?: string, insideBlock = false): AstNode | AstNode[] | null {
+    this.skipAnnotations();
+    const startTok = this.peek();
+    if (!startTok) return null;
+
+    // C++ Destructor `~ClassName()` or Constructor `ClassName(...)` / Java Constructor `ClassName(...)`
+    const save = this.pos;
+    while (!this.isAtEnd() && this.isModifier(this.peek()!.lexeme)) this.advance();
+
+    // Generic method `<T> ReturnType method(...)` in Java
+    if (this.language === 'java' && this.check('<') && this.looksLikeTemplateArgs(this.pos)) {
+      this.skipTemplateArgs();
+      this.constructs.add('Generics');
+    }
+
+    const maybeName = this.peek();
+    if (
+      ownerClassName &&
+      ((maybeName?.lexeme === '~' && this.peek(1)?.lexeme === ownerClassName) ||
+        (maybeName?.lexeme === ownerClassName && this.peek(1)?.lexeme === '('))
+    ) {
+      let ctorName = this.advance()!.lexeme;
+      if (ctorName === '~') {
+        ctorName += this.advance()!.lexeme;
+        this.constructs.add('Destructors');
+      } else {
+        this.constructs.add('Constructors');
+      }
+      return this.parseFunctionRest(ctorName, ownerClassName, maybeName!.line, true);
+    }
+    this.pos = save;
+
+    const varType = this.parseTypeSpec();
+
+    // Handle C++ operator overloading `Type operator+(...)`
+    let name = '';
+    const nameTok = this.peek();
+    if (this.language === 'cpp' && nameTok?.lexeme === 'operator') {
+      this.advance();
+      const opParts: string[] = ['operator'];
+      while (!this.isAtEnd() && !this.check('(')) {
+        opParts.push(this.advance()!.lexeme);
+      }
+      name = opParts.join('');
+      this.constructs.add('Operator Overloading');
+    } else if (nameTok?.lexeme === '(' && this.peek(1)?.lexeme === '*') {
+      // Function pointer variable declaration: `int (*fp)(int, int) = add;`
+      this.advance(); // (
+      this.advance(); // *
+      name = this.peek()?.token_type === 'IDENTIFIER' ? this.advance()!.lexeme : 'fn_ptr';
+      this.skipBalanced('(', ')');
+      if (this.check('(')) this.skipBalanced('(', ')');
+      this.constructs.add('Function Pointers');
+      let init: AstNode | null = null;
+      if (this.match('=')) {
+        init = this.parseExpr();
+      }
+      this.expect(';', "Expected ';' after function pointer declaration");
+      this.counts.declarations += 1;
+      return { type: 'VarDecl', var_type: `${varType} (*)`, name, value: init, line: startTok.line };
+    } else if (nameTok?.token_type === 'IDENTIFIER') {
+      name = this.advance()!.lexeme;
+      // C++ out-of-line method definition `ClassName::methodName(...)`
+      while (this.language === 'cpp' && this.check('::') && this.peek(1)) {
+        this.advance();
+        if (this.check('~')) {
+          this.advance();
+          name += `::~${this.advance()?.lexeme || ''}`;
+        } else {
+          name += `::${this.advance()?.lexeme || ''}`;
+        }
+      }
+    } else {
+      // Malformed declaration
+      this.addError(nameTok, `Expected identifier in declaration after type '${varType}'`);
+      this.synchronize([';', '}']);
+      return null;
+    }
+
+    // Function or Method declaration / definition (or C++ direct constructor initialization inside a block)
+    if (this.check('(')) {
+      if (insideBlock && this.language === 'cpp') {
+        let look = this.pos + 1;
+        let depth = 1;
+        while (look < this.tokens.length && depth > 0) {
+          if (this.tokens[look].lexeme === '(') depth += 1;
+          else if (this.tokens[look].lexeme === ')') depth -= 1;
+          look += 1;
+        }
+        if (this.tokens[look]?.lexeme !== '{') {
+          return this.parseVariableRest(varType, name, startTok.line);
+        }
+      }
+      return this.parseFunctionRest(name, varType, startTok.line, false);
+    }
+
+    // Otherwise variable / array / field declaration list
+    return this.parseVariableRest(varType, name, startTok.line);
+  }
+
+  private parseFunctionRest(
+    name: string,
+    returnType: string,
+    line: number,
+    isCtorOrDtor: boolean
+  ): AstNode {
+    const params: Array<{ name: string; param_type: string; line: number }> = [];
+    this.expect('(', `Expected '(' in function '${name}'`);
+
+    if (!this.check(')')) {
+      if (this.check('void') && this.peek(1)?.lexeme === ')') {
+        this.advance();
+      } else {
+        while (!this.isAtEnd() && !this.check(')')) {
+          if (this.check('...')) {
+            this.advance();
+            params.push({ name: '...', param_type: 'varargs', line: this.peek()?.line || line });
+            break;
+          }
+          const pTok = this.peek();
+          const pLine = pTok ? pTok.line : line;
+          const pType = this.parseTypeSpec();
+          let pName = `param_${params.length}`;
+          // Handle function pointer parameter `int (*cmp)(const void*, const void*)`
+          if (this.check('(') && this.peek(1)?.lexeme === '*') {
+            this.advance();
+            this.advance();
+            if (this.peek()?.token_type === 'IDENTIFIER') pName = this.advance()!.lexeme;
+            this.match(')');
+            if (this.check('(')) this.skipBalanced('(', ')');
+          } else {
+            if (this.check('...')) {
+              // Java varargs `String... args`
+              this.advance();
+            }
+            if (this.peek()?.token_type === 'IDENTIFIER') {
+              pName = this.advance()!.lexeme;
+            }
+            // C/C++ array param dims `int arr[]`, `int mat[][10]`
+            while (this.check('[')) {
+              this.skipBalanced('[', ']');
+              this.constructs.add('Arrays');
+            }
+            // Default parameter value `int x = 0`
+            if (this.match('=')) {
+              this.parseAssignExpr();
+            }
+          }
+          params.push({ name: pName, param_type: pType, line: pLine });
+          if (!this.match(',')) break;
+        }
+      }
+    }
+    this.expect(')', `Expected ')' after parameter list of '${name}'`);
+
+    // Optional C++ `const`, `override`, `final`, `noexcept`, `= 0`, `= default`, `= delete`
+    while (
+      this.language === 'cpp' &&
+      (this.check('const') ||
+        this.check('override') ||
+        this.check('final') ||
+        this.check('noexcept') ||
+        this.check('volatile'))
+    ) {
+      if (this.check('override')) this.constructs.add('Polymorphism / Virtual');
+      this.advance();
+      if (this.check('(')) this.skipBalanced('(', ')');
+    }
+
+    // Java `throws Ex1, Ex2`
+    if (this.language === 'java' && this.match('throws')) {
+      this.constructs.add('Exception Handling');
+      while (!this.isAtEnd() && !this.check('{') && !this.check(';')) {
+        this.advance();
+      }
+    }
+
+    // C++ constructor member initializer list `: a(x), b(y)`
+    if (this.language === 'cpp' && isCtorOrDtor && this.match(':')) {
+      while (!this.isAtEnd() && !this.check('{') && !this.check(';')) {
+        if (this.check('(')) this.skipBalanced('(', ')');
+        else if (this.check('{')) break;
+        else this.advance();
+      }
+    }
+
+    // Pure virtual / default / deleted or prototype declaration `;`
+    if (this.language === 'cpp' && this.match('=')) {
+      while (!this.isAtEnd() && !this.check(';')) this.advance();
+    }
+
+    if (name === 'main') {
+      this.hasEntryPoint = true;
+    }
+
+    if (this.match(';')) {
+      this.counts.declarations += 1;
+      return {
+        type: 'FunctionPrototype',
+        name,
+        return_type: returnType,
+        params,
+        line,
+      };
+    }
+
+    if (!this.check('{')) {
+      this.addError(this.peek(), `Expected '{' or ';' after signature of '${name}'`);
+      this.synchronize([';', '}']);
+      return {
+        type: 'FunctionDecl',
+        name,
+        return_type: returnType,
+        params,
+        body: { type: 'Block', statements: [], line },
+        line,
+      };
+    }
+
+    this.counts.functions += 1;
+    this.constructs.add(this.language === 'c' ? 'Functions' : 'Functions / Methods');
+    const body = this.parseBlock();
+    return {
+      type: 'FunctionDecl',
+      name,
+      return_type: returnType,
+      params,
+      body,
+      line,
+    };
+  }
+
+  private parseVariableRest(baseType: string, firstName: string, line: number): AstNode[] {
+    const decls: AstNode[] = [];
+
+    const parseOne = (name: string, nameLine: number): AstNode => {
+      const dims: AstNode[] = [];
+      let isArray = false;
+      while (this.check('[')) {
+        isArray = true;
+        this.constructs.add('Arrays');
+        this.advance(); // [
+        if (!this.check(']')) {
+          dims.push(this.parseExpr());
+        } else {
+          dims.push({ type: 'Literal', value: 0, literal_type: 'int', line: nameLine });
+        }
+        this.expect(']', `Expected ']' in array declaration '${name}'`);
+      }
+
+      let value: AstNode | null = null;
+      if (this.match('=')) {
+        if (this.check('{')) {
+          value = this.parseInitializerList();
+        } else {
+          value = this.parseAssignExpr();
+        }
+      } else if (this.language === 'cpp' && this.check('(')) {
+        // C++ direct constructor initialization e.g. `vector<int> v(n, 0);`
+        const args: AstNode[] = [];
+        this.advance();
+        if (!this.check(')')) {
+          do {
+            args.push(this.parseAssignExpr());
+          } while (this.match(','));
+        }
+        this.expect(')', `Expected ')' in constructor initializer for '${name}'`);
+        value = { type: 'CallExpr', callee: baseType, args, line: nameLine };
+      } else if (this.language === 'cpp' && this.check('{')) {
+        value = this.parseInitializerList();
+      }
+
+      this.counts.declarations += 1;
+      return {
+        type: 'VarDecl',
+        var_type: isArray || dims.length > 0 ? `${baseType}${'[]'.repeat(Math.max(1, dims.length))}` : baseType,
+        name,
+        dimensions: dims,
+        value,
+        line: nameLine,
+      };
+    };
+
+    decls.push(parseOne(firstName, line));
+
+    while (this.match(',')) {
+      // Consume extra `*` or `&` per declarator e.g. `int *a, *b;`
+      while (this.check('*') || this.check('&')) {
+        this.advance();
+      }
+      const nextNameTok = this.peek();
+      if (nextNameTok && nextNameTok.token_type === 'IDENTIFIER') {
+        this.advance();
+        decls.push(parseOne(nextNameTok.lexeme, nextNameTok.line));
+      } else {
+        this.addError(nextNameTok, "Expected variable identifier after ','");
+        break;
+      }
+    }
+
+    this.expect(';', `Expected ';' after declaration of '${firstName}'`);
+    return decls;
+  }
+
+  private parseDeclaratorList(baseType: string, line: number, expectSemi: boolean): AstNode[] {
+    const first = this.check('*') ? (() => { this.advance(); return this.advance()?.lexeme || 'var'; })() : (this.advance()?.lexeme || 'var');
+    if (expectSemi) {
+      return this.parseVariableRest(baseType, first, line);
+    }
+    return [{ type: 'VarDecl', var_type: baseType, name: first, value: null, line }];
+  }
+
+  private parseInitializerList(): AstNode {
+    const start = this.advance()!; // {
+    const elements: AstNode[] = [];
+    while (!this.isAtEnd() && !this.check('}')) {
+      if (this.check('{')) {
+        elements.push(this.parseInitializerList());
+      } else {
+        elements.push(this.parseAssignExpr());
+      }
+      if (!this.match(',')) break;
+    }
+    this.expect('}', "Expected '}' to close initializer list");
+    return { type: 'InitializerList', elements, line: start.line };
+  }
+
+  private parseBlock(): AstNode {
+    const startTok = this.expect('{', "Expected '{'");
+    const line = startTok ? startTok.line : (this.peek()?.line ?? 1);
+    const statements: AstNode[] = [];
+
+    while (!this.isAtEnd() && !this.check('}')) {
+      const sp = this.pos;
+      const stmt = this.parseStatement();
+      if (stmt) {
+        if (Array.isArray(stmt)) statements.push(...stmt);
+        else statements.push(stmt);
+      }
+      if (this.pos === sp && !this.isAtEnd()) {
+        const bad = this.advance();
+        this.addError(bad, `Unexpected token '${bad?.lexeme}' inside block`);
+      }
+    }
+    this.expect('}', "Expected '}' to close block");
+    return { type: 'Block', statements, line };
+  }
+
+  private parseStatement(): AstNode | AstNode[] | null {
+    const t = this.peek();
+    if (!t) return null;
+
+    if (t.lexeme === ';') {
+      this.advance();
+      return null;
+    }
+    if (t.lexeme === '{') {
+      return this.parseBlock();
+    }
+
+    // Labelled statement e.g. `done: return 0;` (exclude `case`/`default`)
+    if (t.token_type === 'IDENTIFIER' && this.peek(1)?.lexeme === ':') {
+      this.advance();
+      this.advance();
+      const followed = this.check('}') ? null : this.parseStatement();
+      this.counts.total_statements += 1;
+      return { type: 'LabelStmt', label: t.lexeme, statement: followed, line: t.line };
+    }
+
+    if (t.lexeme === 'if') return this.parseIf();
+    if (t.lexeme === 'while') return this.parseWhile();
+    if (t.lexeme === 'do') return this.parseDoWhile();
+    if (t.lexeme === 'for') return this.parseFor();
+    if (t.lexeme === 'switch') return this.parseSwitch();
+    if (t.lexeme === 'return') return this.parseReturn();
+    if (t.lexeme === 'break') {
+      this.advance();
+      this.expect(';', "Expected ';' after 'break'");
+      this.counts.total_statements += 1;
+      return { type: 'BreakStmt', line: t.line };
+    }
+    if (t.lexeme === 'continue') {
+      this.advance();
+      this.expect(';', "Expected ';' after 'continue'");
+      this.counts.total_statements += 1;
+      return { type: 'ContinueStmt', line: t.line };
+    }
+    if (t.lexeme === 'goto') {
+      this.advance();
+      const lbl = this.peek()?.token_type === 'IDENTIFIER' ? this.advance()!.lexeme : '';
+      this.expect(';', "Expected ';' after 'goto'");
+      this.counts.total_statements += 1;
+      return { type: 'GotoStmt', label: lbl, line: t.line };
+    }
+    if (t.lexeme === 'try') return this.parseTryCatch();
+    if (t.lexeme === 'throw') {
+      this.advance();
+      const expr = this.check(';') ? null : this.parseExpr();
+      this.expect(';', "Expected ';' after 'throw'");
+      this.counts.total_statements += 1;
+      this.constructs.add('Exception Handling');
+      return { type: 'ThrowStmt', value: expr, line: t.line };
+    }
+    if (this.language === 'cpp' && t.lexeme === 'delete') {
+      this.advance();
+      this.match('[');
+      this.match(']');
+      const expr = this.parseExpr();
+      this.expect(';', "Expected ';' after 'delete'");
+      this.counts.total_statements += 1;
+      this.constructs.add('Dynamic Memory (new/delete)');
+      return { type: 'DeleteStmt', target: expr, line: t.line };
+    }
+
+    if (t.lexeme === 'typedef' || t.lexeme === 'struct' || t.lexeme === 'union' || t.lexeme === 'enum') {
+      const look = this.pos + 1;
+      if (t.lexeme === 'typedef' || this.tokens[look + 1]?.lexeme === '{') {
+        return this.parseTopLevel();
+      }
+    }
+
+    if (this.looksLikeDeclarationStart()) {
+      this.counts.total_statements += 1;
+      return this.parseDeclOrFunc(undefined, true);
+    }
+
+    // Expression statement
+    this.counts.total_statements += 1;
+    const expr = this.parseExpr();
+    this.expect(';', "Expected ';' after expression");
+    return { type: 'ExprStmt', expression: expr, line: t.line };
+  }
+
+  private parseIf(): AstNode {
+    const tok = this.advance()!; // if
+    this.counts.control_flow_statements += 1;
+    this.counts.total_statements += 1;
+    this.constructs.add('Conditional Statements (if/else)');
+
+    this.expect('(', "Expected '(' after 'if'");
+    if (this.check(')')) {
+      this.addError(this.peek(), "Expected condition inside 'if (...)'");
+    }
+    const condition = this.check(')') ? { type: 'Literal', value: 1, literal_type: 'int', line: tok.line } : this.parseExpr();
+    this.expect(')', "Expected ')' after 'if' condition");
+    const thenBranch = this.parseStatement() ?? { type: 'Block', statements: [], line: tok.line };
+    let elseBranch: AstNode | AstNode[] | null = null;
+    if (this.match('else')) {
+      elseBranch = this.parseStatement();
+    }
+    return { type: 'IfStmt', condition, then_branch: thenBranch, else_branch: elseBranch, line: tok.line };
+  }
+
+  private parseWhile(): AstNode {
+    const tok = this.advance()!; // while
+    this.counts.control_flow_statements += 1;
+    this.counts.total_statements += 1;
+    this.constructs.add('Loops (while)');
+
+    this.expect('(', "Expected '(' after 'while'");
+    if (this.check(')')) {
+      this.addError(this.peek(), "Expected condition inside 'while (...)'");
+    }
+    const condition = this.check(')') ? { type: 'Literal', value: 1, literal_type: 'int', line: tok.line } : this.parseExpr();
+    this.expect(')', "Expected ')' after 'while' condition");
+    const body = this.parseStatement() ?? { type: 'Block', statements: [], line: tok.line };
+    return { type: 'WhileStmt', condition, body, line: tok.line };
+  }
+
+  private parseDoWhile(): AstNode {
+    const tok = this.advance()!; // do
+    this.counts.control_flow_statements += 1;
+    this.counts.total_statements += 1;
+    this.constructs.add('Loops (do-while)');
+
+    const body = this.parseStatement() ?? { type: 'Block', statements: [], line: tok.line };
+    this.expect('while', "Expected 'while' after 'do' loop body");
+    this.expect('(', "Expected '(' after 'while'");
+    const condition = this.check(')') ? { type: 'Literal', value: 1, literal_type: 'int', line: tok.line } : this.parseExpr();
+    this.expect(')', "Expected ')' after 'do-while' condition");
+    this.expect(';', "Expected ';' after 'do-while' statement");
+    return { type: 'DoWhileStmt', condition, body, line: tok.line };
+  }
+
+  private parseFor(): AstNode {
+    const tok = this.advance()!; // for
+    this.counts.control_flow_statements += 1;
+    this.counts.total_statements += 1;
+    this.constructs.add('Loops (for)');
+
+    this.expect('(', "Expected '(' after 'for'");
+
+    // Detect range-based for: `for (type var : iterable)` (look for ':' at paren depth 0 before ';')
+    let isRangeFor = false;
+    {
+      let i = this.pos;
+      let depth = 0;
+      while (i < this.tokens.length) {
+        const lex = this.tokens[i].lexeme;
+        if (lex === '(') depth += 1;
+        else if (lex === ')') {
+          if (depth === 0) break;
+          depth -= 1;
+        } else if (depth === 0 && lex === ';') {
+          break;
+        } else if (depth === 0 && lex === ':' && (this.language === 'cpp' || this.language === 'java')) {
+          isRangeFor = true;
+          break;
+        }
+        i += 1;
+      }
+    }
+
+    if (isRangeFor) {
+      this.constructs.add('Range-Based Loops');
+      // Structured binding e.g. `for (auto [k, v] : map)` or standard `for (auto& x : arr)`
+      let varType = 'auto';
+      let varName = 'item';
+      const extraNames: string[] = [];
+      if (this.looksLikeDeclarationStart()) {
+        varType = this.parseTypeSpec();
+      }
+      if (this.check('[')) {
+        this.advance();
+        while (!this.isAtEnd() && !this.check(']')) {
+          if (this.peek()?.token_type === 'IDENTIFIER') extraNames.push(this.advance()!.lexeme);
+          else this.advance();
+        }
+        this.expect(']', "Expected ']' in structured binding");
+        varName = extraNames[0] || 'item';
+      } else if (this.peek()?.token_type === 'IDENTIFIER') {
+        varName = this.advance()!.lexeme;
+      }
+      this.expect(':', "Expected ':' in range-based for loop");
+      const iterable = this.parseExpr();
+      this.expect(')', "Expected ')' after range-based for header");
+      const body = this.parseStatement() ?? { type: 'Block', statements: [], line: tok.line };
+      return {
+        type: 'RangeForStmt',
+        var_type: varType,
+        var_name: varName,
+        extra_names: extraNames,
+        iterable,
+        body,
+        line: tok.line,
+      };
+    }
+
+    let init: AstNode | AstNode[] | null = null;
+    if (!this.check(';')) {
+      if (this.looksLikeDeclarationStart()) {
+        init = this.parseDeclOrFunc();
+      } else {
+        init = this.parseExpr();
+        this.expect(';', "Expected ';' after 'for' initializer");
+      }
+    } else {
+      this.advance();
+    }
+
+    let condition: AstNode | null = null;
+    if (!this.check(';')) {
+      condition = this.parseExpr();
+    }
+    this.expect(';', "Expected ';' after 'for' condition");
+
+    let update: AstNode | null = null;
+    if (!this.check(')')) {
+      update = this.parseExpr();
+    }
+    this.expect(')', "Expected ')' after 'for' header");
+
+    const body = this.parseStatement() ?? { type: 'Block', statements: [], line: tok.line };
+    return { type: 'ForStmt', init, condition, update, body, line: tok.line };
+  }
+
+  private parseSwitch(): AstNode {
+    const tok = this.advance()!; // switch
+    this.counts.control_flow_statements += 1;
+    this.counts.total_statements += 1;
+    this.constructs.add('Switch Statements');
+
+    this.expect('(', "Expected '(' after 'switch'");
+    const discriminant = this.parseExpr();
+    this.expect(')', "Expected ')' after switch expression");
+    this.expect('{', "Expected '{' for switch body");
+
+    const cases: Array<{ test: AstNode | null; statements: AstNode[]; line: number }> = [];
+    while (!this.isAtEnd() && !this.check('}')) {
+      if (this.match('case')) {
+        const cLine = this.prev()!.line;
+        const test = this.parseExpr();
+        this.expect(':', "Expected ':' after case label");
+        const stmts: AstNode[] = [];
+        while (!this.isAtEnd() && !this.check('case') && !this.check('default') && !this.check('}')) {
+          const s = this.parseStatement();
+          if (s) {
+            if (Array.isArray(s)) stmts.push(...s);
+            else stmts.push(s);
+          }
+        }
+        cases.push({ test, statements: stmts, line: cLine });
+      } else if (this.match('default')) {
+        const cLine = this.prev()!.line;
+        this.expect(':', "Expected ':' after default label");
+        const stmts: AstNode[] = [];
+        while (!this.isAtEnd() && !this.check('case') && !this.check('default') && !this.check('}')) {
+          const s = this.parseStatement();
+          if (s) {
+            if (Array.isArray(s)) stmts.push(...s);
+            else stmts.push(s);
+          }
+        }
+        cases.push({ test: null, statements: stmts, line: cLine });
+      } else {
+        const bad = this.advance();
+        this.addError(bad, `Unexpected token '${bad?.lexeme}' inside switch block (expected 'case' or 'default')`);
+      }
+    }
+    this.expect('}', "Expected '}' to close switch");
+    return { type: 'SwitchStmt', discriminant, cases, line: tok.line };
+  }
+
+  private parseReturn(): AstNode {
+    const tok = this.advance()!; // return
+    this.counts.total_statements += 1;
+    let value: AstNode | null = null;
+    if (!this.check(';')) {
+      value = this.parseExpr();
+    }
+    this.expect(';', "Expected ';' after return statement");
+    return { type: 'ReturnStmt', value, line: tok.line };
+  }
+
+  private parseTryCatch(): AstNode {
+    const tok = this.advance()!; // try
+    this.constructs.add('Exception Handling');
+    this.counts.total_statements += 1;
+    if (this.check('(')) {
+      // Java try-with-resources
+      this.skipBalanced('(', ')');
+    }
+    const tryBlock = this.parseBlock();
+    const catches: Array<{ param_type: string; param_name: string; body: AstNode; line: number }> = [];
+    while (this.match('catch')) {
+      const cLine = this.prev()!.line;
+      this.expect('(', "Expected '(' after 'catch'");
+      let pType = 'Exception';
+      let pName = 'e';
+      if (this.check('...')) {
+        this.advance();
+        pType = '...';
+      } else if (!this.check(')')) {
+        pType = this.parseTypeSpec();
+        if (this.peek()?.token_type === 'IDENTIFIER') {
+          pName = this.advance()!.lexeme;
+        }
+      }
+      this.expect(')', "Expected ')' after catch parameter");
+      const cBody = this.parseBlock();
+      catches.push({ param_type: pType, param_name: pName, body: cBody, line: cLine });
+    }
+    let finallyBlock: AstNode | null = null;
+    if (this.match('finally')) {
+      finallyBlock = this.parseBlock();
+    }
+    return { type: 'TryStmt', try_block: tryBlock, catches, finally_block: finallyBlock, line: tok.line };
+  }
+
+  private parseExpr(): AstNode {
+    let expr = this.parseAssignExpr();
+    while (this.check(',')) {
+      const op = this.advance()!;
+      const right = this.parseAssignExpr();
+      expr = { type: 'SequenceExpr', left: expr, right, line: op.line };
+    }
+    return expr;
+  }
+
+  private parseAssignExpr(): AstNode {
+    return this.parseBinaryExpr(1);
+  }
+
+  private parseBinaryExpr(minPrec: number): AstNode {
+    let left = this.parseUnaryExpr();
+
+    while (!this.isAtEnd()) {
+      const opTok = this.peek();
+      if (!opTok) break;
+      const op = opTok.lexeme;
+      const prec = EXPR_OP_PRECEDENCE[op];
+      if (prec === undefined || prec < minPrec) break;
+
+      this.advance();
+
+      if (op === '?') {
+        this.constructs.add('Ternary Operator');
+        const trueExpr = this.parseExpr();
+        this.expect(':', "Expected ':' in ternary expression");
+        const falseExpr = this.parseBinaryExpr(2);
+        left = { type: 'TernaryExpr', condition: left, true_expr: trueExpr, false_expr: falseExpr, line: opTok.line };
+        continue;
+      }
+
+      if (['&', '|', '^', '<<', '>>', '>>>', '&=', '|=', '^=', '<<=', '>>='].includes(op)) {
+        // Distinguish bitshift vs C++ stream I/O conservatively when identifier isn't cout/cin/cerr
+        if (op !== '<<' && op !== '>>') {
+          this.constructs.add('Bitwise Operations');
+        }
+      }
+
+      const nextMinPrec = ASSIGNMENT_OPS.has(op) ? prec : prec + 1;
+      const right = this.parseBinaryExpr(nextMinPrec);
+
+      if (ASSIGNMENT_OPS.has(op)) {
+        left = { type: 'Assignment', op, target: left, value: right, line: opTok.line };
+      } else {
+        left = { type: 'BinaryOp', op, left, right, line: opTok.line };
+      }
+    }
+
+    return left;
+  }
+
+  private parseUnaryExpr(): AstNode {
+    const t = this.peek();
+    if (!t) {
+      this.addError(null, 'Unexpected end of input in expression');
+      return { type: 'Literal', value: 0, literal_type: 'int', line: 1 };
+    }
+
+    // sizeof(...) / alignof(...)
+    if (t.lexeme === 'sizeof' || t.lexeme === 'alignof') {
+      this.advance();
+      if (this.check('(')) {
+        this.skipBalanced('(', ')');
+      } else {
+        this.parseUnaryExpr();
+      }
+      return { type: 'SizeofExpr', line: t.line };
+    }
+
+    // C++ casts: static_cast<T>(expr), dynamic_cast<T>(expr), reinterpret_cast<T>(expr), const_cast<T>(expr)
+    if (
+      this.language === 'cpp' &&
+      ['static_cast', 'dynamic_cast', 'reinterpret_cast', 'const_cast'].includes(t.lexeme) &&
+      this.peek(1)?.lexeme === '<'
+    ) {
+      this.advance();
+      this.skipTemplateArgs();
+      this.expect('(', 'Expected ( after cast target type');
+      const inner = this.parseExpr();
+      this.expect(')', 'Expected ) after cast expression');
+      return { type: 'CastExpr', expr: inner, line: t.line };
+    }
+
+    // C-style cast `(Type)expr` vs parenthesized expression `(expr)`
+    if (t.lexeme === '(' && this.looksLikeCast()) {
+      this.advance(); // (
+      const targetType = this.parseTypeSpec();
+      this.expect(')', "Expected ')' after cast type");
+      const operand = this.parseUnaryExpr();
+      return { type: 'CastExpr', target_type: targetType, expr: operand, line: t.line };
+    }
+
+    if (['++', '--', '+', '-', '!', '~', '*', '&'].includes(t.lexeme)) {
+      this.advance();
+      if (t.lexeme === '*' || t.lexeme === '&') this.constructs.add('Pointers');
+      if (t.lexeme === '~') this.constructs.add('Bitwise Operations');
+      const operand = this.parseUnaryExpr();
+      return { type: 'UnaryOp', op: t.lexeme, operand, prefix: true, line: t.line };
+    }
+
+    return this.parsePostfixExpr();
+  }
+
+  private looksLikeCast(): boolean {
+    let i = this.pos + 1;
+    if (i >= this.tokens.length) return false;
+    if (this.tokens[i].lexeme === 'struct' || this.tokens[i].lexeme === 'union' || this.tokens[i].lexeme === 'enum') {
+      return true;
+    }
+    while (i < this.tokens.length && this.isModifier(this.tokens[i].lexeme)) i += 1;
+    if (i >= this.tokens.length) return false;
+    const tk = this.tokens[i];
+    if (!this.isBuiltinTypeKeyword(tk.lexeme) && !this.knownTypes.has(tk.lexeme)) return false;
+    i += 1;
+    while (i < this.tokens.length && (this.tokens[i].lexeme === '*' || this.tokens[i].lexeme === '&' || this.isModifier(this.tokens[i].lexeme) || this.tokens[i].lexeme === '[' || this.tokens[i].lexeme === ']')) {
+      i += 1;
+    }
+    if (i >= this.tokens.length || this.tokens[i].lexeme !== ')') return false;
+    const afterClose = this.tokens[i + 1];
+    if (!afterClose) return false;
+    // In C/C++/Java, `(Type)` followed by binary op / `;` / `)` is a paren expr; followed by operand/prefix op is a cast
+    return (
+      afterClose.token_type === 'IDENTIFIER' ||
+      afterClose.token_type === 'INTEGER' ||
+      afterClose.token_type === 'FLOAT' ||
+      afterClose.token_type === 'CHAR' ||
+      afterClose.token_type === 'STRING' ||
+      afterClose.lexeme === '(' ||
+      afterClose.lexeme === '-' ||
+      afterClose.lexeme === '+' ||
+      afterClose.lexeme === '!' ||
+      afterClose.lexeme === '~' ||
+      afterClose.lexeme === '*' ||
+      afterClose.lexeme === '&'
+    );
+  }
+
+  private parsePostfixExpr(): AstNode {
+    let expr = this.parsePrimaryExpr();
+
+    while (!this.isAtEnd()) {
+      const t = this.peek();
+      if (!t) break;
+
+      if (t.lexeme === '(') {
+        this.advance();
+        const args: AstNode[] = [];
+        if (!this.check(')')) {
+          do {
+            args.push(this.parseAssignExpr());
+          } while (this.match(','));
+        }
+        this.expect(')', "Expected ')' after function arguments");
+        const formatCallee = (node: AstNode): string => {
+          if (typeof node.name === 'string') return node.name;
+          if (typeof node.member === 'string' && node.object && typeof node.object === 'object') {
+            const sep = node.type === 'PtrMemberAccess' ? '->' : '.';
+            return `${formatCallee(node.object as AstNode)}${sep}${node.member}`;
+          }
+          return typeof node.member === 'string' ? node.member : 'call';
+        };
+        const calleeName = formatCallee(expr);
+        expr = { type: 'CallExpr', callee: calleeName, target: expr, args, line: t.line };
+        continue;
+      }
+
+      if (t.lexeme === '[') {
+        this.advance();
+        this.constructs.add('Arrays');
+        const index = this.parseExpr();
+        this.expect(']', "Expected ']' after array index");
+        expr = { type: 'ArrayAccess', array: expr, index, line: t.line };
+        continue;
+      }
+
+      if (t.lexeme === '.' || t.lexeme === '->' || t.lexeme === '::') {
+        this.advance();
+        if (t.lexeme === '->') this.constructs.add('Pointers');
+        const memberTok = this.peek();
+        const memberName = memberTok ? this.advance()!.lexeme : '';
+        if (t.lexeme === '::' && expr.type === 'Identifier') {
+          expr = { type: 'Identifier', name: `${String(expr.name)}::${memberName}`, line: t.line };
+        } else {
+          expr = {
+            type: t.lexeme === '->' ? 'PtrMemberAccess' : 'MemberAccess',
+            object: expr,
+            member: memberName,
+            line: t.line,
+          };
+        }
+        continue;
+      }
+
+      if (t.lexeme === '++' || t.lexeme === '--') {
+        this.advance();
+        expr = { type: 'UnaryOp', op: t.lexeme, operand: expr, prefix: false, line: t.line };
+        continue;
+      }
+
+      // Template method/function call e.g. `func<int>(x)`
+      if (t.lexeme === '<' && this.looksLikeTemplateArgs(this.pos)) {
+        const save = this.pos;
+        const tpl = this.skipTemplateArgs();
+        if (tpl && this.check('(')) {
+          this.constructs.add(this.language === 'java' ? 'Generics' : 'Templates / STL');
+          continue;
+        }
+        this.pos = save;
+      }
+
+      break;
+    }
+
+    return expr;
+  }
+
+  private parsePrimaryExpr(): AstNode {
+    const t = this.peek();
+    if (!t) {
+      this.addError(null, 'Expected expression');
+      return { type: 'Literal', value: 0, literal_type: 'int', line: 1 };
+    }
+
+    // C++ / Java `new Type(...)` or `new Type[n]` (in primary so postfix chaining like `new Item().weight()` works)
+    if ((this.language === 'cpp' || this.language === 'java') && t.lexeme === 'new') {
+      this.advance();
+      this.constructs.add(this.language === 'cpp' ? 'Dynamic Memory (new/delete)' : 'Object Instantiation');
+      const allocType = this.parseTypeSpec();
+      const dims: AstNode[] = [];
+      const args: AstNode[] = [];
+      while (this.check('[')) {
+        this.advance();
+        if (!this.check(']')) dims.push(this.parseExpr());
+        this.expect(']', "Expected ']' in array allocation");
+        this.constructs.add('Arrays');
+      }
+      if (this.check('(')) {
+        this.advance();
+        if (!this.check(')')) {
+          do {
+            args.push(this.parseAssignExpr());
+          } while (this.match(','));
+        }
+        this.expect(')', "Expected ')' after constructor arguments");
+      }
+      if (this.check('{')) {
+        this.skipBalanced('{', '}');
+      }
+      return { type: 'NewExpr', alloc_type: allocType, args, dimensions: dims, line: t.line };
+    }
+
+    // C++ lambda `[captures](params) { body }`
+    if (this.language === 'cpp' && t.lexeme === '[' && this.looksLikeCppLambda()) {
+      this.constructs.add('Lambda Expressions');
+      this.skipBalanced('[', ']');
+      const params: Array<{ name: string; param_type: string; line: number }> = [];
+      if (this.check('(')) {
+        this.advance();
+        while (!this.isAtEnd() && !this.check(')')) {
+          const pLine = this.peek()?.line || t.line;
+          const pType = this.parseTypeSpec();
+          const pName = this.peek()?.token_type === 'IDENTIFIER' ? this.advance()!.lexeme : `p_${params.length}`;
+          params.push({ name: pName, param_type: pType, line: pLine });
+          if (!this.match(',')) break;
+        }
+        this.expect(')', "Expected ')' after lambda parameters");
+      }
+      if (this.check('mutable')) this.advance();
+      if (this.check('->')) {
+        this.advance();
+        this.parseTypeSpec();
+      }
+      const body = this.check('{') ? this.parseBlock() : { type: 'Block', statements: [], line: t.line };
+      return { type: 'LambdaExpr', params, body, line: t.line };
+    }
+
+    // Java lambda `(a, b) -> expr` or `x -> expr`
+    if (this.language === 'java' && ((t.lexeme === '(' && this.looksLikeJavaLambda()) || (t.token_type === 'IDENTIFIER' && this.peek(1)?.lexeme === '->'))) {
+      this.constructs.add('Lambda Expressions');
+      const params: Array<{ name: string; param_type: string; line: number }> = [];
+      if (this.check('(')) {
+        this.advance();
+        while (!this.isAtEnd() && !this.check(')')) {
+          const pLine = this.peek()?.line || t.line;
+          if (this.peek()?.token_type === 'IDENTIFIER' && (this.peek(1)?.lexeme === ',' || this.peek(1)?.lexeme === ')')) {
+            params.push({ name: this.advance()!.lexeme, param_type: 'var', line: pLine });
+          } else {
+            const pType = this.parseTypeSpec();
+            const pName = this.peek()?.token_type === 'IDENTIFIER' ? this.advance()!.lexeme : `p_${params.length}`;
+            params.push({ name: pName, param_type: pType, line: pLine });
+          }
+          if (!this.match(',')) break;
+        }
+        this.expect(')', "Expected ')' after lambda parameters");
+      } else {
+        params.push({ name: this.advance()!.lexeme, param_type: 'var', line: t.line });
+      }
+      this.expect('->', "Expected '->' in lambda expression");
+      const body = this.check('{') ? this.parseBlock() : this.parseAssignExpr();
+      return { type: 'LambdaExpr', params, body, line: t.line };
+    }
+
+    if (t.lexeme === '(') {
+      this.advance();
+      const expr = this.parseExpr();
+      this.expect(')', "Expected ')'");
+      return expr;
+    }
+
+    if (t.lexeme === '{') {
+      return this.parseInitializerList();
+    }
+
+    if (t.token_type === 'INTEGER') {
+      this.advance();
+      return { type: 'Literal', value: parseIntLit(t.lexeme), literal_type: 'int', line: t.line };
+    }
+    if (t.token_type === 'FLOAT') {
+      this.advance();
+      return { type: 'Literal', value: parseFloatLit(t.lexeme), literal_type: 'float', line: t.line };
+    }
+    if (t.token_type === 'STRING') {
+      this.advance();
+      this.constructs.add('Strings');
+      // Adjacent C/C++ string literal concatenation `"a" "b"`
+      let val = t.lexeme;
+      while (this.peek()?.token_type === 'STRING') {
+        val += this.advance()!.lexeme;
+      }
+      return { type: 'Literal', value: val, literal_type: 'string', line: t.line };
+    }
+    if (t.token_type === 'CHAR') {
+      this.advance();
+      return { type: 'Literal', value: t.lexeme, literal_type: 'char', line: t.line };
+    }
+    if (t.lexeme === 'true' || t.lexeme === 'false') {
+      this.advance();
+      return { type: 'Literal', value: t.lexeme === 'true', literal_type: 'bool', line: t.line };
+    }
+    if (t.lexeme === 'NULL' || t.lexeme === 'nullptr' || t.lexeme === 'null') {
+      this.advance();
+      return { type: 'Literal', value: 0, literal_type: 'null', line: t.line };
+    }
+    if (t.lexeme === 'this' || t.lexeme === 'super') {
+      this.advance();
+      return { type: 'Identifier', name: t.lexeme, line: t.line };
+    }
+    if (t.token_type === 'IDENTIFIER' || this.isBuiltinTypeKeyword(t.lexeme)) {
+      this.advance();
+      return { type: 'Identifier', name: t.lexeme, line: t.line };
+    }
+
+    this.addError(t, `Unexpected token '${t.lexeme}' in expression`);
+    this.advance();
+    return { type: 'Literal', value: 0, literal_type: 'int', line: t.line };
+  }
+
+  private looksLikeCppLambda(): boolean {
+    let i = this.pos;
+    if (this.tokens[i]?.lexeme !== '[') return false;
+    let d = 1;
+    i += 1;
+    while (i < this.tokens.length && d > 0) {
+      if (this.tokens[i].lexeme === '[') d += 1;
+      else if (this.tokens[i].lexeme === ']') d -= 1;
+      i += 1;
+    }
+    const next = this.tokens[i]?.lexeme;
+    return next === '(' || next === '{' || next === 'mutable' || next === '->';
+  }
+
+  private looksLikeJavaLambda(): boolean {
+    let i = this.pos;
+    if (this.tokens[i]?.lexeme !== '(') return false;
+    let d = 1;
+    i += 1;
+    while (i < this.tokens.length && d > 0) {
+      if (this.tokens[i].lexeme === '(') d += 1;
+      else if (this.tokens[i].lexeme === ')') d -= 1;
+      i += 1;
+    }
+    return this.tokens[i]?.lexeme === '->';
+  }
+}
+
+function runSyntaxPhase(language: LangId, code: string, tokens: Token[]): { phase: PhaseResult; ast: AstProgram } {
+  const parser = new UnifiedParser(language, tokens);
+  const { ast, analysis } = parser.parse();
+  const langName = language === 'cpp' ? 'C++' : language.toUpperCase();
+  const errorMsgs = analysis.syntax_errors.map((e) => `Line ${e.line}, Col ${e.column}: ${e.message}`);
+
+  return {
+    ast,
+    phase: {
+      phase_number: 2,
+      phase_name: 'Syntax Analysis',
+      success: analysis.status === 'valid',
+      description:
+        analysis.status === 'valid'
+          ? `Validated ${langName} grammar across ${code.split(/\r?\n/).length} lines (${analysis.summary.functions} function/method(s), ${analysis.summary.total_statements} statement(s))`
+          : `Detected ${analysis.syntax_errors.length} syntax error(s) in ${langName} source`,
+      result: analysis,
+      explanation: '',
+      errors: errorMsgs,
+    },
+  };
+}
+
+// ============================================================================
+// SECTION 3: PHASE 3 SEMANTIC ANALYSIS (C, C++, JAVA)
+// ============================================================================
+
+const C_BUILTINS = new Set([
+  'printf', 'scanf', 'fprintf', 'fscanf', 'sprintf', 'sscanf', 'snprintf', 'vprintf',
+  'puts', 'putchar', 'getchar', 'gets', 'fgets', 'fputs', 'fgetc', 'fputc',
+  'fopen', 'fclose', 'fread', 'fwrite', 'fseek', 'ftell', 'rewind', 'feof', 'ferror', 'fflush',
+  'malloc', 'calloc', 'realloc', 'free', 'abort', 'exit', 'atexit', 'system', 'getenv',
+  'atoi', 'atol', 'atoll', 'atof', 'strtol', 'strtoll', 'strtod', 'rand', 'srand',
+  'qsort', 'bsearch', 'abs', 'labs', 'llabs', 'div', 'ldiv',
+  'strlen', 'strcpy', 'strncpy', 'strcat', 'strncat', 'strcmp', 'strncmp', 'strchr',
+  'strrchr', 'strstr', 'strtok', 'strdup', 'memcpy', 'memmove', 'memset', 'memcmp',
+  'isalpha', 'isdigit', 'isalnum', 'islower', 'isupper', 'tolower', 'toupper', 'isspace', 'ispunct',
+  'sqrt', 'cbrt', 'pow', 'exp', 'log', 'log2', 'log10', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
+  'ceil', 'floor', 'round', 'fabs', 'fmod', 'hypot', 'isnan', 'isinf',
+  'time', 'clock', 'difftime', 'mktime', 'assert', 'errno', 'perror', 'strerror',
+  'NULL', 'EOF', 'stdin', 'stdout', 'stderr', 'true', 'false',
+  'INT_MAX', 'INT_MIN', 'UINT_MAX', 'LONG_MAX', 'LONG_MIN', 'LLONG_MAX', 'LLONG_MIN',
+  'SHRT_MAX', 'SHRT_MIN', 'CHAR_MAX', 'CHAR_MIN', 'FLT_MAX', 'DBL_MAX', 'SIZE_MAX',
+  'SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'EXIT_SUCCESS', 'EXIT_FAILURE', 'RAND_MAX', 'M_PI',
+]);
+
+const CPP_BUILTINS = new Set([
+  ...C_BUILTINS,
+  'std', 'cout', 'cin', 'cerr', 'clog', 'wcout', 'wcin', 'endl', 'flush', 'ws',
+  'string', 'wstring', 'string_view', 'vector', 'array', 'deque', 'list', 'forward_list',
+  'set', 'multiset', 'unordered_set', 'map', 'multimap', 'unordered_map',
+  'stack', 'queue', 'priority_queue', 'pair', 'tuple', 'bitset', 'optional', 'variant', 'any',
+  'make_pair', 'make_tuple', 'tie', 'get', 'swap', 'min', 'max', 'minmax', 'clamp',
+  'sort', 'stable_sort', 'partial_sort', 'nth_element', 'reverse', 'rotate', 'unique',
+  'lower_bound', 'upper_bound', 'binary_search', 'equal_range', 'find', 'find_if',
+  'count', 'count_if', 'accumulate', 'fill', 'fill_n', 'copy', 'transform', 'for_each',
+  'next_permutation', 'prev_permutation', 'gcd', 'lcm', 'iota', 'merge',
+  'stoi', 'stol', 'stoll', 'stoul', 'stoull', 'stof', 'stod', 'to_string', 'getline',
+  'ifstream', 'ofstream', 'fstream', 'stringstream', 'istringstream', 'ostringstream',
+  'shared_ptr', 'unique_ptr', 'weak_ptr', 'make_shared', 'make_unique', 'move', 'forward',
+  'ios', 'ios_base', 'fixed', 'setprecision', 'setw', 'setfill', 'left', 'right', 'boolalpha',
+  'numeric_limits', 'greater', 'less', 'function', 'exception', 'runtime_error', 'logic_error',
+  'nullptr', 'npos', 'this', 'auto', 'size_t',
+]);
+
+const JAVA_BUILTINS = new Set([
+  'System', 'Math', 'Arrays', 'Collections', 'Objects', 'String', 'StringBuilder', 'StringBuffer',
+  'Integer', 'Long', 'Double', 'Float', 'Boolean', 'Character', 'Byte', 'Short', 'Number', 'Object',
+  'Scanner', 'BufferedReader', 'BufferedWriter', 'InputStreamReader', 'OutputStreamWriter',
+  'PrintWriter', 'StringTokenizer', 'File', 'FileReader', 'FileWriter', 'Files', 'Paths', 'Path',
+  'List', 'ArrayList', 'LinkedList', 'Vector', 'Stack', 'Queue', 'Deque', 'ArrayDeque', 'PriorityQueue',
+  'Set', 'HashSet', 'LinkedHashSet', 'TreeSet', 'Map', 'HashMap', 'LinkedHashMap', 'TreeMap',
+  'Comparator', 'Comparable', 'Iterator', 'Iterable', 'Optional', 'Stream', 'Collectors', 'IntStream',
+  'Thread', 'Runnable', 'Exception', 'RuntimeException', 'IOException', 'IllegalArgumentException',
+  'IndexOutOfBoundsException', 'NullPointerException', 'ArithmeticException', 'Throwable',
+  'Class', 'Enum', 'Record', 'BigInteger', 'BigDecimal', 'Random', 'Pattern', 'Matcher',
+  'Override', 'SuppressWarnings', 'FunctionalInterface', 'Deprecated',
+  'out', 'err', 'in', 'this', 'super', 'null', 'true', 'false', 'length', 'args',
+]);
+
+interface ScopeFrame {
+  name: string;
+  symbols: Map<string, SymbolEntry>;
+}
+
+class UnifiedSemanticAnalyzer {
+  private language: LangId;
+  private builtins: Set<string>;
+  private scopes: ScopeFrame[] = [];
+  private totalScopes = 0;
+  private allSymbols: SymbolEntry[] = [];
+  private errors: string[] = [];
+  private checksPassed: string[] = [];
+  private functions = new Map<string, { returnType: string; paramCount: number; variadic: boolean }>();
+  private currentReturnType: string | null = null;
+  private currentFunctionName = '';
+  private loopDepth = 0;
+  private switchDepth = 0;
+  private labelsDeclared = new Set<string>();
+  private gotosUsed: Array<{ label: string; line: number }> = [];
+
+  constructor(language: LangId) {
+    this.language = language;
+    this.builtins =
+      language === 'c' ? C_BUILTINS : language === 'cpp' ? CPP_BUILTINS : JAVA_BUILTINS;
+  }
+
+  private pushScope(name: string) {
+    this.scopes.push({ name, symbols: new Map() });
+    this.totalScopes += 1;
+  }
+
+  private popScope() {
+    if (this.scopes.length > 1) this.scopes.pop();
+  }
+
+  private currentScope(): ScopeFrame {
+    return this.scopes[this.scopes.length - 1];
+  }
+
+  private declareSymbol(name: string, type: string, line: number, allowShadowOrDuplicate = false) {
+    if (!name || name === 'anonymous') return;
+    const scope = this.currentScope();
+    const existing = scope.symbols.get(name);
+    if (existing) {
+      if (!allowShadowOrDuplicate && scope.name !== 'global') {
+        this.errors.push(
+          `Line ${line}: Redeclaration of '${name}' in scope '${scope.name}' (previously declared at line ${existing.declared_at})`
+        );
+      }
+      return;
+    }
+    const entry: SymbolEntry = {
+      name,
+      type,
+      scope: scope.name,
+      declared_at: line,
+      used_at: [],
+    };
+    scope.symbols.set(name, entry);
+    this.allSymbols.push(entry);
+  }
+
+  private lookup(name: string): SymbolEntry | null {
+    for (let i = this.scopes.length - 1; i >= 0; i -= 1) {
+      const hit = this.scopes[i].symbols.get(name);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private recordUse(rawName: string, line: number, allowExternal = false) {
+    if (!rawName) return;
+    const baseName = rawName.includes('::') ? rawName.split('::').pop() || rawName : rawName;
+    const sym = this.lookup(rawName) || this.lookup(baseName);
+    if (sym) {
+      if (!sym.used_at.includes(line)) {
+        sym.used_at.push(line);
+      }
+      return;
+    }
+    if (
+      allowExternal ||
+      this.builtins.has(rawName) ||
+      this.builtins.has(baseName) ||
+      rawName.startsWith('std::')
+    ) {
+      return;
+    }
+    this.errors.push(`Line ${line}: Undeclared identifier '${rawName}'`);
+  }
+
+  analyze(ast: AstProgram): PhaseResult {
+    this.pushScope('global');
+
+    // Register #define macros and standard namespaces
+    for (const m of ast.macros) {
+      this.declareSymbol(m.name, 'macro', m.line, true);
+    }
+
+    // Pre-pass: register top-level types, enums, typedefs, and function signatures so forward/mutual recursion works
+    for (const decl of ast.declarations) {
+      this.preregisterTopLevel(decl);
+    }
+
+    // Main semantic traversal
+    for (const decl of ast.declarations) {
+      this.visitNode(decl);
+    }
+
+    // Validate goto labels in C/C++
+    for (const g of this.gotosUsed) {
+      if (!this.labelsDeclared.has(g.label)) {
+        this.errors.push(`Line ${g.line}: Label '${g.label}' used in goto is not defined`);
+      }
+    }
+
+    // Sort usage line numbers cleanly
+    for (const sym of this.allSymbols) {
+      sym.used_at.sort((a, b) => a - b);
+    }
+
+    this.checksPassed.push('Symbol table built');
+    if (this.errors.length === 0) {
+      this.checksPassed.push('Scope analysis completed');
+    }
+    this.checksPassed.push(
+      `Checked ${this.allSymbols.length} symbol${this.allSymbols.length === 1 ? '' : 's'}`
+    );
+
+    const langLabel = this.language === 'cpp' ? 'C++' : this.language.toUpperCase();
+    return {
+      phase_number: 3,
+      phase_name: 'Semantic Analysis',
+      success: this.errors.length === 0,
+      description:
+        this.errors.length === 0
+          ? `Verified ${langLabel} semantics across ${this.allSymbols.length} symbol(s) with 0 errors`
+          : `Detected ${this.errors.length} semantic error(s) across ${this.allSymbols.length} symbol(s)`,
+      result: {
+        symbol_table: this.allSymbols,
+        checks_passed: this.checksPassed,
+        scope_count: this.totalScopes,
+      },
+      explanation: '',
+      errors: this.errors,
+    };
+  }
+
+  private preregisterTopLevel(node: AstNode) {
+    const t = String(node.type || '');
+    const line = Number(node.line || 1);
+    if (t === 'FunctionDecl' || t === 'FunctionPrototype') {
+      const name = String(node.name || '');
+      const ret = String(node.return_type || 'void');
+      const params = Array.isArray(node.params) ? node.params : [];
+      const variadic = params.some((p) => String((p as AstNode).param_type) === 'varargs');
+      this.functions.set(name, { returnType: ret, paramCount: params.length, variadic });
+      this.declareSymbol(name, `function(${ret})`, line, true);
+    } else if (t === 'ClassDecl') {
+      const name = String(node.name || '');
+      const kind = String(node.kind || 'class');
+      this.declareSymbol(name, kind, line, true);
+    } else if (t === 'EnumDecl') {
+      const name = String(node.name || '');
+      if (name !== 'anonymous') this.declareSymbol(name, 'enum', line, true);
+      if (Array.isArray(node.enumerators)) {
+        for (const e of node.enumerators as string[]) {
+          this.declareSymbol(e, 'enum_constant', line, true);
+        }
+      }
+    } else if (t === 'TypedefDecl') {
+      this.declareSymbol(String(node.name || ''), 'typedef', line, true);
+    } else if (t === 'NamespaceDecl' && Array.isArray(node.body)) {
+      for (const inner of node.body as AstNode[]) {
+        this.preregisterTopLevel(inner);
+      }
+    }
+  }
+
+  private visitNode(node: AstNode | AstNode[] | null | undefined) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) this.visitNode(item);
+      return;
+    }
+
+    const t = String(node.type || '');
+    const line = Number(node.line || 1);
+
+    if (t === 'NamespaceDecl') {
+      this.pushScope(`namespace:${String(node.name || '')}`);
+      if (Array.isArray(node.body)) {
+        for (const inner of node.body as AstNode[]) this.visitNode(inner);
+      }
+      this.popScope();
+      return;
+    }
+
+    if (t === 'ClassDecl') {
+      const clsName = String(node.name || 'class');
+      const kind = String(node.kind || 'class');
+      this.declareSymbol(clsName, kind, line, true);
+      this.pushScope(`${kind}:${clsName}`);
+      if (Array.isArray(node.template_params)) {
+        for (const tp of node.template_params as string[]) {
+          this.declareSymbol(tp, 'template_param', line, true);
+        }
+      }
+      if (Array.isArray(node.members)) {
+        // Pre-declare fields and methods inside class scope so methods can reference fields declared below them
+        for (const m of node.members as AstNode[]) {
+          if (m.type === 'VarDecl') {
+            this.declareSymbol(String(m.name || ''), String(m.var_type || 'var'), Number(m.line || line), true);
+          } else if (m.type === 'FunctionDecl' || m.type === 'FunctionPrototype') {
+            this.declareSymbol(String(m.name || ''), `method(${String(m.return_type || 'void')})`, Number(m.line || line), true);
+          }
+        }
+        for (const m of node.members as AstNode[]) {
+          this.visitNode(m);
+        }
+      }
+      this.popScope();
+      return;
+    }
+
+    if (t === 'FunctionDecl') {
+      const fnName = String(node.name || '');
+      const retType = String(node.return_type || 'void');
+      const prevRet = this.currentReturnType;
+      const prevFn = this.currentFunctionName;
+      this.currentReturnType = retType;
+      this.currentFunctionName = fnName;
+
+      // Register template params if generic/templated function
+      this.pushScope(fnName);
+      if (Array.isArray(node.template_params)) {
+        for (const tp of node.template_params as string[]) {
+          this.declareSymbol(tp, 'template_param', line, true);
+        }
+      }
+      if (Array.isArray(node.params)) {
+        for (const p of node.params as Array<{ name: string; param_type: string; line?: number }>) {
+          if (p.name && p.name !== '...') {
+            this.declareSymbol(p.name, p.param_type || 'param', Number(p.line || line), true);
+          }
+        }
+      }
+      if (node.body) {
+        const body = node.body as AstNode;
+        if (body.type === 'Block' && Array.isArray(body.statements)) {
+          for (const st of body.statements as AstNode[]) this.visitNode(st);
+        } else {
+          this.visitNode(body);
+        }
+      }
+      this.popScope();
+      this.currentReturnType = prevRet;
+      this.currentFunctionName = prevFn;
+      return;
+    }
+
+    if (t === 'Block') {
+      this.pushScope(`${this.currentScope().name}:block@${line}`);
+      if (Array.isArray(node.statements)) {
+        for (const st of node.statements as AstNode[]) this.visitNode(st);
+      }
+      this.popScope();
+      return;
+    }
+
+    if (t === 'VarDecl') {
+      const varName = String(node.name || '');
+      const varType = String(node.var_type || 'int');
+      if (Array.isArray(node.dimensions)) {
+        for (const dim of node.dimensions as AstNode[]) this.visitExpr(dim);
+      }
+      if (node.value) {
+        const valNode = node.value as AstNode;
+        this.visitExpr(valNode);
+        this.checkTypeCompatibility(varType, valNode, line);
+      }
+      const sc = this.currentScope().name;
+      const inAggregate =
+        sc.startsWith('struct:') ||
+        sc.startsWith('union:') ||
+        sc.startsWith('class:') ||
+        sc.startsWith('interface:');
+      this.declareSymbol(varName, varType, line, inAggregate);
+      return;
+    }
+
+    if (t === 'IfStmt') {
+      this.visitExpr(node.condition as AstNode);
+      this.visitNode(node.then_branch as AstNode);
+      if (node.else_branch) this.visitNode(node.else_branch as AstNode);
+      return;
+    }
+
+    if (t === 'WhileStmt' || t === 'DoWhileStmt') {
+      this.visitExpr(node.condition as AstNode);
+      this.loopDepth += 1;
+      this.visitNode(node.body as AstNode);
+      this.loopDepth -= 1;
+      return;
+    }
+
+    if (t === 'ForStmt') {
+      this.pushScope(`${this.currentScope().name}:for@${line}`);
+      if (node.init) this.visitNode(node.init as AstNode | AstNode[]);
+      if (node.condition) this.visitExpr(node.condition as AstNode);
+      if (node.update) this.visitExpr(node.update as AstNode);
+      this.loopDepth += 1;
+      this.visitNode(node.body as AstNode);
+      this.loopDepth -= 1;
+      this.popScope();
+      return;
+    }
+
+    if (t === 'RangeForStmt') {
+      this.visitExpr(node.iterable as AstNode);
+      this.pushScope(`${this.currentScope().name}:for@${line}`);
+      const extra = Array.isArray(node.extra_names) ? (node.extra_names as string[]) : [];
+      if (extra.length > 0) {
+        for (const n of extra) this.declareSymbol(n, String(node.var_type || 'auto'), line, true);
+      } else {
+        this.declareSymbol(String(node.var_name || 'item'), String(node.var_type || 'auto'), line, true);
+      }
+      this.loopDepth += 1;
+      this.visitNode(node.body as AstNode);
+      this.loopDepth -= 1;
+      this.popScope();
+      return;
+    }
+
+    if (t === 'SwitchStmt') {
+      this.visitExpr(node.discriminant as AstNode);
+      this.switchDepth += 1;
+      if (Array.isArray(node.cases)) {
+        for (const c of node.cases as Array<{ test: AstNode | null; statements: AstNode[] }>) {
+          if (c.test) this.visitExpr(c.test);
+          for (const st of c.statements) this.visitNode(st);
+        }
+      }
+      this.switchDepth -= 1;
+      return;
+    }
+
+    if (t === 'BreakStmt') {
+      if (this.loopDepth === 0 && this.switchDepth === 0) {
+        this.errors.push(`Line ${line}: 'break' statement not within a loop or switch`);
+      }
+      return;
+    }
+
+    if (t === 'ContinueStmt') {
+      if (this.loopDepth === 0) {
+        this.errors.push(`Line ${line}: 'continue' statement not within a loop`);
+      }
+      return;
+    }
+
+    if (t === 'LabelStmt') {
+      this.labelsDeclared.add(String(node.label || ''));
+      if (node.statement) this.visitNode(node.statement as AstNode);
+      return;
+    }
+
+    if (t === 'GotoStmt') {
+      this.gotosUsed.push({ label: String(node.label || ''), line });
+      return;
+    }
+
+    if (t === 'ReturnStmt') {
+      if (node.value) {
+        this.visitExpr(node.value as AstNode);
+        if (this.currentReturnType && /(?:^|\s)void$/.test(this.currentReturnType)) {
+          this.errors.push(`Line ${line}: Void function '${this.currentFunctionName}' should not return a value`);
+        } else if (this.currentReturnType) {
+          this.checkTypeCompatibility(this.currentReturnType, node.value as AstNode, line);
+        }
+      }
+      return;
+    }
+
+    if (t === 'TryStmt') {
+      this.visitNode(node.try_block as AstNode);
+      if (Array.isArray(node.catches)) {
+        for (const c of node.catches as Array<{ param_type: string; param_name: string; body: AstNode; line: number }>) {
+          this.pushScope(`${this.currentScope().name}:catch@${c.line}`);
+          this.declareSymbol(c.param_name, c.param_type, c.line, true);
+          this.visitNode(c.body);
+          this.popScope();
+        }
+      }
+      if (node.finally_block) this.visitNode(node.finally_block as AstNode);
+      return;
+    }
+
+    if (t === 'ThrowStmt' && node.value) {
+      this.visitExpr(node.value as AstNode);
+      return;
+    }
+
+    if (t === 'DeleteStmt' && node.target) {
+      this.visitExpr(node.target as AstNode);
+      return;
+    }
+
+    if (t === 'ExprStmt' && node.expression) {
+      this.visitExpr(node.expression as AstNode);
+    }
+  }
+
+  private normalizeScalarType(rawType: string): 'numeric' | 'bool' | 'string' | null {
+    if (!rawType || /[*&[\]<>]/.test(rawType)) return null;
+    const tokens = rawType.trim().split(/\s+/);
+    const last = tokens[tokens.length - 1] || '';
+    if (last === 'String' || last === 'string' || rawType.endsWith('::string')) return 'string';
+    if (last === 'boolean' || last === 'bool' || last === '_Bool') return 'bool';
+    if (
+      [
+        'int', 'long', 'short', 'byte', 'char', 'float', 'double',
+        'signed', 'unsigned', 'size_t', 'ssize_t', 'int32_t', 'int64_t', 'uint32_t', 'uint64_t',
+      ].includes(last)
+    ) {
+      return 'numeric';
+    }
+    return null;
+  }
+
+  private inferSimpleExprKind(node: AstNode | null | undefined): 'string' | 'bool' | 'numeric' | null {
+    if (!node) return null;
+    const t = String(node.type || '');
+    if (t === 'Literal') {
+      const lt = String(node.literal_type || '');
+      if (lt === 'string') return 'string';
+      if (lt === 'bool') return 'bool';
+      if (lt === 'int' || lt === 'float' || lt === 'char') return 'numeric';
+      return null;
+    }
+    if (t === 'Identifier') {
+      const sym = this.lookup(String(node.name || ''));
+      if (sym) return this.normalizeScalarType(sym.type);
+      return null;
+    }
+    if (t === 'BinaryOp') {
+      const op = String(node.op || '');
+      if (['==', '!=', '<', '<=', '>', '>=', '&&', '||'].includes(op)) return 'bool';
+      const lk = this.inferSimpleExprKind(node.left as AstNode);
+      const rk = this.inferSimpleExprKind(node.right as AstNode);
+      if (op === '+' && (lk === 'string' || rk === 'string')) return 'string';
+      if (['+', '-', '*', '/', '%'].includes(op) && lk === 'numeric' && rk === 'numeric') return 'numeric';
+    }
+    return null;
+  }
+
+  private checkTypeCompatibility(targetType: string, valueNode: AstNode, line: number) {
+    const targetKind = this.normalizeScalarType(targetType);
+    if (!targetKind) return;
+    const exprKind = this.inferSimpleExprKind(valueNode);
+    if (!exprKind) return;
+
+    if ((targetKind === 'numeric' || targetKind === 'bool') && exprKind === 'string') {
+      this.errors.push(`Line ${line}: Type mismatch: cannot assign string value to '${targetType}'`);
+      return;
+    }
+    if (this.language === 'java') {
+      if (targetKind === 'numeric' && exprKind === 'bool') {
+        this.errors.push(`Line ${line}: Type mismatch: boolean cannot be converted to '${targetType}'`);
+      } else if (targetKind === 'bool' && exprKind === 'numeric') {
+        this.errors.push(`Line ${line}: Type mismatch: numeric value cannot be converted to 'boolean'`);
+      }
+    }
+  }
+
+  private visitExpr(node: AstNode | null | undefined) {
+    if (!node) return;
+    const t = String(node.type || '');
+    const line = Number(node.line || 1);
+
+    if (t === 'Identifier') {
+      this.recordUse(String(node.name || ''), line, false);
+      return;
+    }
+    if (t === 'BinaryOp' || t === 'SequenceExpr') {
+      this.visitExpr(node.left as AstNode);
+      this.visitExpr(node.right as AstNode);
+      return;
+    }
+    if (t === 'Assignment') {
+      const target = node.target as AstNode;
+      const value = node.value as AstNode;
+      this.visitExpr(target);
+      this.visitExpr(value);
+      if (target?.type === 'Identifier' && node.op === '=') {
+        const sym = this.lookup(String(target.name || ''));
+        if (sym) {
+          this.checkTypeCompatibility(sym.type, value, line);
+        }
+      }
+      return;
+    }
+    if (t === 'UnaryOp') {
+      this.visitExpr(node.operand as AstNode);
+      return;
+    }
+    if (t === 'TernaryExpr') {
+      this.visitExpr(node.condition as AstNode);
+      this.visitExpr(node.true_expr as AstNode);
+      this.visitExpr(node.false_expr as AstNode);
+      return;
+    }
+    if (t === 'ArrayAccess') {
+      this.visitExpr(node.array as AstNode);
+      this.visitExpr(node.index as AstNode);
+      return;
+    }
+    if (t === 'MemberAccess' || t === 'PtrMemberAccess') {
+      this.visitExpr(node.object as AstNode);
+      return;
+    }
+    if (t === 'CallExpr') {
+      const target = node.target as AstNode | undefined;
+      const callee = String(node.callee || '');
+      if (target && target.type === 'Identifier') {
+        this.recordUse(callee, line, true);
+        if (this.language === 'c') {
+          const fnInfo = this.functions.get(callee);
+          const args = Array.isArray(node.args) ? node.args : [];
+          if (fnInfo && !fnInfo.variadic && args.length !== fnInfo.paramCount) {
+            this.errors.push(
+              `Line ${line}: Function '${callee}' expects ${fnInfo.paramCount} argument(s), got ${args.length}`
+            );
+          }
+        }
+      } else if (target) {
+        this.visitExpr(target);
+      }
+      if (Array.isArray(node.args)) {
+        for (const a of node.args as AstNode[]) this.visitExpr(a);
+      }
+      return;
+    }
+    if (t === 'NewExpr') {
+      if (Array.isArray(node.dimensions)) {
+        for (const d of node.dimensions as AstNode[]) this.visitExpr(d);
+      }
+      if (Array.isArray(node.args)) {
+        for (const a of node.args as AstNode[]) this.visitExpr(a);
+      }
+      return;
+    }
+    if (t === 'CastExpr') {
+      this.visitExpr(node.expr as AstNode);
+      return;
+    }
+    if (t === 'InitializerList' && Array.isArray(node.elements)) {
+      for (const el of node.elements as AstNode[]) this.visitExpr(el);
+      return;
+    }
+    if (t === 'LambdaExpr') {
+      this.pushScope(`${this.currentScope().name}:lambda@${line}`);
+      if (Array.isArray(node.params)) {
+        for (const p of node.params as Array<{ name: string; param_type: string; line: number }>) {
+          this.declareSymbol(p.name, p.param_type || 'auto', Number(p.line || line), true);
+        }
+      }
+      if (node.body) {
+        const body = node.body as AstNode;
+        if (body.type === 'Block') this.visitNode(body);
+        else this.visitExpr(body);
+      }
+      this.popScope();
+    }
+  }
+}
+
+function runSemanticPhase(language: LangId, ast: AstProgram): PhaseResult {
+  const analyzer = new UnifiedSemanticAnalyzer(language);
+  return analyzer.analyze(ast);
+}
+
+// ============================================================================
+// SECTION 4: PHASE 4 INTERMEDIATE CODE GENERATION (THREE-ADDRESS CODE)
+// ============================================================================
+
+class UnifiedIRGenerator {
+  private instructions: string[] = [];
+  private tempCounter = 0;
+  private labelCounter = 0;
+  private breakTargets: string[] = [];
+  private continueTargets: string[] = [];
+
+  constructor(_language: LangId) {}
+
+  private newTemp(): string {
+    const name = `t${this.tempCounter}`;
+    this.tempCounter += 1;
+    return name;
+  }
+
+  private newLabel(): string {
+    const name = `L${this.labelCounter}`;
+    this.labelCounter += 1;
+    return name;
+  }
+
+  private emit(inst: string) {
+    this.instructions.push(inst);
+  }
+
+  generate(ast: AstProgram): { phase: PhaseResult; instructions: string[] } {
+    for (const decl of ast.declarations) {
+      this.genDecl(decl);
+    }
+
+    const hasInstructions = this.instructions.length > 0;
+    return {
+      phase: {
+        phase_number: 4,
+        phase_name: 'Intermediate Code Generation',
+        success: hasInstructions,
+        description: hasInstructions
+          ? `Generated ${this.instructions.length} Three-Address Code (TAC) instruction(s) using ${this.tempCounter} temporary(ies) and ${this.labelCounter} label(s)`
+          : 'No executable declarations or statements available to generate Three-Address Code',
+        result: {
+          instructions: this.instructions,
+          temp_count: this.tempCounter,
+          label_count: this.labelCounter,
+        },
+        explanation: '',
+        errors: hasInstructions
+          ? []
+          : ['No valid executable declarations or statements available for intermediate code generation'],
+      },
+      instructions: this.instructions,
+    };
+  }
+
+  private genDecl(node: AstNode | AstNode[] | null | undefined) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) this.genDecl(item);
+      return;
+    }
+    const t = String(node.type || '');
+    if (t === 'NamespaceDecl' && Array.isArray(node.body)) {
+      for (const inner of node.body as AstNode[]) this.genDecl(inner);
+      return;
+    }
+    if (t === 'ClassDecl') {
+      const clsName = String(node.name || 'Class');
+      this.emit(`${String(node.kind || 'class')} ${clsName}:`);
+      if (Array.isArray(node.members)) {
+        for (const m of node.members as AstNode[]) this.genDecl(m);
+      }
+      this.emit(`end ${String(node.kind || 'class')} ${clsName}`);
+      return;
+    }
+    if (t === 'FunctionDecl') {
+      const name = String(node.name || 'fn');
+      this.emit(`func ${name}:`);
+      if (Array.isArray(node.params)) {
+        for (const p of node.params as Array<{ name: string }>) {
+          if (p.name && p.name !== '...') this.emit(`  param_decl ${p.name}`);
+        }
+      }
+      if (node.body) this.genStmt(node.body as AstNode);
+      this.emit(`end func ${name}`);
+      return;
+    }
+    if (t === 'VarDecl') {
+      this.genStmt(node);
+    }
+  }
+
+  private genStmt(node: AstNode | AstNode[] | null | undefined) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) this.genStmt(item);
+      return;
+    }
+
+    const t = String(node.type || '');
+    if (t === 'Block') {
+      if (Array.isArray(node.statements)) {
+        for (const st of node.statements as AstNode[]) this.genStmt(st);
+      }
+      return;
+    }
+
+    if (t === 'VarDecl') {
+      const name = String(node.name || 'var');
+      const dims = Array.isArray(node.dimensions) ? (node.dimensions as AstNode[]) : [];
+      if (dims.length > 0) {
+        const dimStr = dims.map((d) => this.genExpr(d)).join('][');
+        this.emit(`  decl ${name}[${dimStr}]`);
+      }
+      if (node.value) {
+        const valNode = node.value as AstNode;
+        if (valNode.type === 'InitializerList' && Array.isArray(valNode.elements)) {
+          const elems = valNode.elements as AstNode[];
+          for (let i = 0; i < elems.length; i += 1) {
+            if (elems[i].type === 'InitializerList' && Array.isArray(elems[i].elements)) {
+              const sub = elems[i].elements as AstNode[];
+              for (let j = 0; j < sub.length; j += 1) {
+                const v = this.genExpr(sub[j]);
+                this.emit(`  ${name}[${i}][${j}] = ${v}`);
+              }
+            } else {
+              const v = this.genExpr(elems[i]);
+              this.emit(`  ${name}[${i}] = ${v}`);
+            }
+          }
+        } else {
+          const v = this.genExpr(valNode);
+          this.emit(`  ${name} = ${v}`);
+        }
+      }
+      return;
+    }
+
+    if (t === 'IfStmt') {
+      const cond = this.genExpr(node.condition as AstNode);
+      const lElse = this.newLabel();
+      const lEnd = this.newLabel();
+      this.emit(`  iffalse ${cond} goto ${lElse}`);
+      this.genStmt(node.then_branch as AstNode);
+      if (node.else_branch) {
+        this.emit(`  goto ${lEnd}`);
+        this.emit(`${lElse}:`);
+        this.genStmt(node.else_branch as AstNode);
+        this.emit(`${lEnd}:`);
+      } else {
+        this.emit(`${lElse}:`);
+      }
+      return;
+    }
+
+    if (t === 'WhileStmt') {
+      const lStart = this.newLabel();
+      const lEnd = this.newLabel();
+      this.breakTargets.push(lEnd);
+      this.continueTargets.push(lStart);
+      this.emit(`${lStart}:`);
+      const cond = this.genExpr(node.condition as AstNode);
+      this.emit(`  iffalse ${cond} goto ${lEnd}`);
+      this.genStmt(node.body as AstNode);
+      this.emit(`  goto ${lStart}`);
+      this.emit(`${lEnd}:`);
+      this.breakTargets.pop();
+      this.continueTargets.pop();
+      return;
+    }
+
+    if (t === 'DoWhileStmt') {
+      const lStart = this.newLabel();
+      const lCond = this.newLabel();
+      const lEnd = this.newLabel();
+      this.breakTargets.push(lEnd);
+      this.continueTargets.push(lCond);
+      this.emit(`${lStart}:`);
+      this.genStmt(node.body as AstNode);
+      this.emit(`${lCond}:`);
+      const cond = this.genExpr(node.condition as AstNode);
+      this.emit(`  if ${cond} goto ${lStart}`);
+      this.emit(`${lEnd}:`);
+      this.breakTargets.pop();
+      this.continueTargets.pop();
+      return;
+    }
+
+    if (t === 'ForStmt') {
+      if (node.init) this.genStmt(node.init as AstNode | AstNode[]);
+      const lStart = this.newLabel();
+      const lUpdate = this.newLabel();
+      const lEnd = this.newLabel();
+      this.breakTargets.push(lEnd);
+      this.continueTargets.push(lUpdate);
+      this.emit(`${lStart}:`);
+      if (node.condition) {
+        const cond = this.genExpr(node.condition as AstNode);
+        this.emit(`  iffalse ${cond} goto ${lEnd}`);
+      }
+      this.genStmt(node.body as AstNode);
+      this.emit(`${lUpdate}:`);
+      if (node.update) this.genExpr(node.update as AstNode);
+      this.emit(`  goto ${lStart}`);
+      this.emit(`${lEnd}:`);
+      this.breakTargets.pop();
+      this.continueTargets.pop();
+      return;
+    }
+
+    if (t === 'RangeForStmt') {
+      const iter = this.genExpr(node.iterable as AstNode);
+      const lStart = this.newLabel();
+      const lEnd = this.newLabel();
+      this.breakTargets.push(lEnd);
+      this.continueTargets.push(lStart);
+      this.emit(`${lStart}:`);
+      this.emit(`  iffalse has_next(${iter}) goto ${lEnd}`);
+      this.emit(`  ${String(node.var_name || 'item')} = next(${iter})`);
+      this.genStmt(node.body as AstNode);
+      this.emit(`  goto ${lStart}`);
+      this.emit(`${lEnd}:`);
+      this.breakTargets.pop();
+      this.continueTargets.pop();
+      return;
+    }
+
+    if (t === 'SwitchStmt') {
+      const disc = this.genExpr(node.discriminant as AstNode);
+      const lEnd = this.newLabel();
+      this.breakTargets.push(lEnd);
+      const cases = Array.isArray(node.cases)
+        ? (node.cases as Array<{ test: AstNode | null; statements: AstNode[] }>)
+        : [];
+      const caseLabels = cases.map(() => this.newLabel());
+      let defaultLabel = lEnd;
+
+      for (let i = 0; i < cases.length; i += 1) {
+        if (cases[i].test === null) {
+          defaultLabel = caseLabels[i];
+        } else {
+          const cv = this.genExpr(cases[i].test);
+          const cmp = this.newTemp();
+          this.emit(`  ${cmp} = ${disc} == ${cv}`);
+          this.emit(`  if ${cmp} goto ${caseLabels[i]}`);
+        }
+      }
+      this.emit(`  goto ${defaultLabel}`);
+      for (let i = 0; i < cases.length; i += 1) {
+        this.emit(`${caseLabels[i]}:`);
+        for (const st of cases[i].statements) this.genStmt(st);
+      }
+      this.emit(`${lEnd}:`);
+      this.breakTargets.pop();
+      return;
+    }
+
+    if (t === 'BreakStmt') {
+      if (this.breakTargets.length > 0) {
+        this.emit(`  goto ${this.breakTargets[this.breakTargets.length - 1]}`);
+      } else {
+        this.emit('  break');
+      }
+      return;
+    }
+
+    if (t === 'ContinueStmt') {
+      if (this.continueTargets.length > 0) {
+        this.emit(`  goto ${this.continueTargets[this.continueTargets.length - 1]}`);
+      } else {
+        this.emit('  continue');
+      }
+      return;
+    }
+
+    if (t === 'LabelStmt') {
+      this.emit(`${String(node.label || 'label')}:`);
+      if (node.statement) this.genStmt(node.statement as AstNode);
+      return;
+    }
+
+    if (t === 'GotoStmt') {
+      this.emit(`  goto ${String(node.label || '')}`);
+      return;
+    }
+
+    if (t === 'ReturnStmt') {
+      if (node.value) {
+        const val = this.genExpr(node.value as AstNode);
+        this.emit(`  return ${val}`);
+      } else {
+        this.emit('  return');
+      }
+      return;
+    }
+
+    if (t === 'TryStmt') {
+      const lCatch = this.newLabel();
+      const lEnd = this.newLabel();
+      this.emit(`  try_begin ${lCatch}`);
+      this.genStmt(node.try_block as AstNode);
+      this.emit(`  try_end`);
+      this.emit(`  goto ${lEnd}`);
+      this.emit(`${lCatch}:`);
+      if (Array.isArray(node.catches)) {
+        for (const c of node.catches as Array<{ param_name: string; body: AstNode }>) {
+          this.emit(`  catch ${c.param_name}`);
+          this.genStmt(c.body);
+        }
+      }
+      this.emit(`${lEnd}:`);
+      if (node.finally_block) this.genStmt(node.finally_block as AstNode);
+      return;
+    }
+
+    if (t === 'ThrowStmt') {
+      const v = node.value ? this.genExpr(node.value as AstNode) : 'exception';
+      this.emit(`  throw ${v}`);
+      return;
+    }
+
+    if (t === 'DeleteStmt') {
+      const target = this.genExpr(node.target as AstNode);
+      this.emit(`  param ${target}`);
+      this.emit(`  call delete, 1`);
+      return;
+    }
+
+    if (t === 'ExprStmt' && node.expression) {
+      this.genExpr(node.expression as AstNode);
+    }
+  }
+
+  private genLValue(node: AstNode): string {
+    const t = String(node.type || '');
+    if (t === 'Identifier') return String(node.name || 'var');
+    if (t === 'ArrayAccess') {
+      const arr = this.genLValue(node.array as AstNode);
+      const idx = this.genExpr(node.index as AstNode);
+      return `${arr}[${idx}]`;
+    }
+    if (t === 'MemberAccess') {
+      const obj = this.genLValue(node.object as AstNode);
+      return `${obj}.${String(node.member || '')}`;
+    }
+    if (t === 'PtrMemberAccess') {
+      const obj = this.genLValue(node.object as AstNode);
+      return `${obj}->${String(node.member || '')}`;
+    }
+    if (t === 'UnaryOp' && node.op === '*') {
+      const inner = this.genExpr(node.operand as AstNode);
+      return `*${inner}`;
+    }
+    return this.genExpr(node);
+  }
+
+  private genExpr(node: AstNode | null | undefined): string {
+    if (!node) return '0';
+    const t = String(node.type || '');
+
+    if (t === 'Literal') {
+      if (node.literal_type === 'bool') return node.value ? '1' : '0';
+      return String(node.value ?? '0');
+    }
+    if (t === 'Identifier') {
+      return String(node.name || '');
+    }
+    if (t === 'SequenceExpr') {
+      this.genExpr(node.left as AstNode);
+      return this.genExpr(node.right as AstNode);
+    }
+    if (t === 'BinaryOp') {
+      const left = this.genExpr(node.left as AstNode);
+      const right = this.genExpr(node.right as AstNode);
+      const op = String(node.op || '+');
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = ${left} ${op} ${right}`);
+      return tmp;
+    }
+    if (t === 'Assignment') {
+      const lhs = this.genLValue(node.target as AstNode);
+      const rhs = this.genExpr(node.value as AstNode);
+      const op = String(node.op || '=');
+      if (op === '=') {
+        this.emit(`  ${lhs} = ${rhs}`);
+      } else {
+        const baseOp = op.slice(0, -1);
+        const tmp = this.newTemp();
+        this.emit(`  ${tmp} = ${lhs} ${baseOp} ${rhs}`);
+        this.emit(`  ${lhs} = ${tmp}`);
+      }
+      return lhs;
+    }
+    if (t === 'UnaryOp') {
+      const op = String(node.op || '');
+      const operandNode = node.operand as AstNode;
+      if (op === '++' || op === '--') {
+        const lval = this.genLValue(operandNode);
+        const arith = op === '++' ? '+' : '-';
+        if (node.prefix) {
+          const tmp = this.newTemp();
+          this.emit(`  ${tmp} = ${lval} ${arith} 1`);
+          this.emit(`  ${lval} = ${tmp}`);
+          return lval;
+        }
+        const prev = this.newTemp();
+        const next = this.newTemp();
+        this.emit(`  ${prev} = ${lval}`);
+        this.emit(`  ${next} = ${lval} ${arith} 1`);
+        this.emit(`  ${lval} = ${next}`);
+        return prev;
+      }
+      const operand = this.genExpr(operandNode);
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = ${op}${operand}`);
+      return tmp;
+    }
+    if (t === 'TernaryExpr') {
+      const cond = this.genExpr(node.condition as AstNode);
+      const res = this.newTemp();
+      const lFalse = this.newLabel();
+      const lEnd = this.newLabel();
+      this.emit(`  iffalse ${cond} goto ${lFalse}`);
+      const tv = this.genExpr(node.true_expr as AstNode);
+      this.emit(`  ${res} = ${tv}`);
+      this.emit(`  goto ${lEnd}`);
+      this.emit(`${lFalse}:`);
+      const fv = this.genExpr(node.false_expr as AstNode);
+      this.emit(`  ${res} = ${fv}`);
+      this.emit(`${lEnd}:`);
+      return res;
+    }
+    if (t === 'ArrayAccess') {
+      const arr = this.genLValue(node.array as AstNode);
+      const idx = this.genExpr(node.index as AstNode);
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = ${arr}[${idx}]`);
+      return tmp;
+    }
+    if (t === 'MemberAccess' || t === 'PtrMemberAccess') {
+      const sep = t === 'PtrMemberAccess' ? '->' : '.';
+      const obj = this.genLValue(node.object as AstNode);
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = ${obj}${sep}${String(node.member || '')}`);
+      return tmp;
+    }
+    if (t === 'CallExpr') {
+      const args = Array.isArray(node.args) ? (node.args as AstNode[]) : [];
+      const argVals = args.map((a) => this.genExpr(a));
+      for (const av of argVals) {
+        this.emit(`  param ${av}`);
+      }
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = call ${String(node.callee || 'fn')}, ${argVals.length}`);
+      return tmp;
+    }
+    if (t === 'NewExpr') {
+      const dims = Array.isArray(node.dimensions) ? (node.dimensions as AstNode[]) : [];
+      const args = Array.isArray(node.args) ? (node.args as AstNode[]) : [];
+      for (const d of dims) this.emit(`  param ${this.genExpr(d)}`);
+      for (const a of args) this.emit(`  param ${this.genExpr(a)}`);
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = new ${String(node.alloc_type || 'Object')}`);
+      return tmp;
+    }
+    if (t === 'CastExpr') {
+      return this.genExpr(node.expr as AstNode);
+    }
+    if (t === 'SizeofExpr') {
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = sizeof`);
+      return tmp;
+    }
+    if (t === 'LambdaExpr') {
+      const tmp = this.newTemp();
+      this.emit(`  ${tmp} = closure`);
+      return tmp;
+    }
+    return '0';
+  }
+}
+
+// ============================================================================
+// SECTION 5: PHASE 5 MULTI-PASS CODE OPTIMIZER (SHARED TAC ENGINE)
+// ============================================================================
+
+const NUMERIC_RE = /^-?\d+(?:\.\d+)?$/;
+const INT_RE = /^-?\d+$/;
+
+function isNum(s: string): boolean {
+  return NUMERIC_RE.test(s);
+}
+
+function isInt(s: string): boolean {
+  return INT_RE.test(s);
+}
+
+function formatFoldedNum(val: number, wasFloat: boolean): string {
+  if (!Number.isFinite(val)) return '0';
+  if (!wasFloat && Number.isInteger(val)) return String(val);
+  return String(Number(val.toFixed(6)));
+}
+
+function foldBinary(op: string, lStr: string, rStr: string): string | null {
+  if (!isNum(lStr) || !isNum(rStr)) return null;
+  const wasFloat = lStr.includes('.') || rStr.includes('.');
+  const l = Number(lStr);
+  const r = Number(rStr);
+
+  switch (op) {
+    case '+': return formatFoldedNum(l + r, wasFloat);
+    case '-': return formatFoldedNum(l - r, wasFloat);
+    case '*': return formatFoldedNum(l * r, wasFloat);
+    case '/': return r !== 0 ? formatFoldedNum(wasFloat ? l / r : Math.trunc(l / r), wasFloat) : null;
+    case '%': return r !== 0 && isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) % Math.trunc(r)) : null;
+    case '&': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) & Math.trunc(r)) : null;
+    case '|': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) | Math.trunc(r)) : null;
+    case '^': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) ^ Math.trunc(r)) : null;
+    case '<<': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) << Math.trunc(r)) : null;
+    case '>>': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) >> Math.trunc(r)) : null;
+    case '>>>': return isInt(lStr) && isInt(rStr) ? String(Math.trunc(l) >>> Math.trunc(r)) : null;
+    case '==': return l === r ? '1' : '0';
+    case '!=': return l !== r ? '1' : '0';
+    case '<': return l < r ? '1' : '0';
+    case '<=': return l <= r ? '1' : '0';
+    case '>': return l > r ? '1' : '0';
+    case '>=': return l >= r ? '1' : '0';
+    case '&&': return l !== 0 && r !== 0 ? '1' : '0';
+    case '||': return l !== 0 || r !== 0 ? '1' : '0';
+    default: return null;
+  }
+}
+
+function simplifyAlgebra(op: string, l: string, r: string): string | null {
+  if (op === '+' && r === '0') return l;
+  if (op === '+' && l === '0') return r;
+  if (op === '-' && r === '0') return l;
+  if (op === '-' && l === r) return '0';
+  if (op === '*' && r === '1') return l;
+  if (op === '*' && l === '1') return r;
+  if (op === '*' && (r === '0' || l === '0')) return '0';
+  if (op === '/' && r === '1') return l;
+  if (op === '|' && r === '0') return l;
+  if (op === '|' && l === '0') return r;
+  if (op === '&' && (r === '0' || l === '0')) return '0';
+  if (op === '^' && r === '0') return l;
+  if (op === '^' && l === '0') return r;
+  if (op === '^' && l === r) return '0';
+  if ((op === '<<' || op === '>>' || op === '>>>') && r === '0') return l;
+  return null;
+}
+
+function runOptimizerPhase(language: LangId, rawInstructions: string[]): PhaseResult {
+  if (rawInstructions.length === 0) {
+    return {
+      phase_number: 5,
+      phase_name: 'Code Optimization',
+      success: false,
+      description: 'No intermediate instructions available to optimize',
+      result: {
+        original: [],
+        optimized: [],
+        transformations: [],
+        instructions_reduced: 0,
+      },
+      explanation: '',
+      errors: ['No intermediate code instructions available for optimization'],
+    };
+  }
+
+  let current = [...rawInstructions];
+  const transformations: string[] = [];
+  const seenTransforms = new Set<string>();
+  const addTransform = (msg: string) => {
+    if (!seenTransforms.has(msg)) {
+      seenTransforms.add(msg);
+      transformations.push(msg);
+    }
+  };
+
+  // Iterative fixed-point passes (max 5)
+  for (let pass = 0; pass < 5; pass += 1) {
+    let changed = false;
+    const nextPass: string[] = [];
+    const env = new Map<string, string>();
+
+    const sub = (tok: string): string => env.get(tok) ?? tok;
+    const invalidateAliasesOf = (varName: string) => {
+      for (const [k, v] of env.entries()) {
+        if (v === varName) env.delete(k);
+      }
+    };
+
+    for (const line of current) {
+      const stripped = line.trim();
+
+      // Label, function header, or jump resets intra-block propagation environment
+      if (
+        stripped.endsWith(':') ||
+        stripped.startsWith('func ') ||
+        stripped.startsWith('end ') ||
+        stripped.startsWith('class ') ||
+        stripped.startsWith('struct ') ||
+        stripped.startsWith('goto ')
+      ) {
+        env.clear();
+        nextPass.push(line);
+        continue;
+      }
+
+      if (stripped.startsWith('iffalse ') || stripped.startsWith('if ')) {
+        const isIfFalse = stripped.startsWith('iffalse ');
+        const m = stripped.match(/^(?:iffalse|if)\s+(\S+)\s+goto\s+(\S+)$/);
+        if (m) {
+          const cond = sub(m[1]);
+          const target = m[2];
+          if (cond !== m[1]) {
+            changed = true;
+            addTransform(`Propagated constant '${m[1]}' -> '${cond}' into branch`);
+          }
+          if (isIfFalse && isNum(cond)) {
+            if (Number(cond) === 0) {
+              nextPass.push(`  goto ${target}`);
+              addTransform(`Branch simplification: constant false -> goto ${target}`);
+            } else {
+              addTransform(`Dead branch elimination: removed always-true check (${cond})`);
+            }
+            changed = true;
+            env.clear();
+            continue;
+          }
+          if (!isIfFalse && isNum(cond)) {
+            if (Number(cond) !== 0) {
+              nextPass.push(`  goto ${target}`);
+              addTransform(`Branch simplification: constant true -> goto ${target}`);
+            } else {
+              addTransform(`Dead branch elimination: removed always-false check`);
+            }
+            changed = true;
+            env.clear();
+            continue;
+          }
+          nextPass.push(`  ${isIfFalse ? 'iffalse' : 'if'} ${cond} goto ${target}`);
+          env.clear();
+          continue;
+        }
+        env.clear();
+        nextPass.push(line);
+        continue;
+      }
+
+      if (stripped.startsWith('param ') || stripped.startsWith('return ')) {
+        const kw = stripped.startsWith('param ') ? 'param' : 'return';
+        const arg = stripped.slice(kw.length + 1).trim();
+        const replaced = sub(arg);
+        if (replaced !== arg) {
+          changed = true;
+          addTransform(`Propagated '${arg}' -> '${replaced}' in ${kw}`);
+        }
+        nextPass.push(`  ${kw} ${replaced}`);
+        continue;
+      }
+
+      if (stripped.includes(' = ')) {
+        const eqIdx = stripped.indexOf(' = ');
+        const lhs = stripped.slice(0, eqIdx).trim();
+        const rhs = stripped.slice(eqIdx + 3).trim();
+
+        // Only safe simple scalar lhs enters propagation map
+        const isSimpleLhs = /^[A-Za-z_][A-Za-z0-9_]*$/.test(lhs);
+
+        if (rhs.startsWith('call ') || rhs.startsWith('new ')) {
+          env.clear();
+          nextPass.push(`  ${lhs} = ${rhs}`);
+          continue;
+        }
+
+        // Binary expression: `a op b` (supports quoted string operands such as `"Sum = " + sum`)
+        const tokenPat = '(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|\\S+)';
+        const binMatch = rhs.match(new RegExp(`^(${tokenPat})\\s+(\\S+)\\s+(${tokenPat})$`));
+        if (binMatch) {
+          const l = sub(binMatch[1]);
+          const op = binMatch[2];
+          const r = sub(binMatch[3]);
+
+          const folded = foldBinary(op, l, r);
+          if (folded !== null) {
+            addTransform(`Constant Folding: ${l} ${op} ${r} -> ${folded}`);
+            if (isSimpleLhs) {
+              invalidateAliasesOf(lhs);
+              env.set(lhs, folded);
+            }
+            nextPass.push(`  ${lhs} = ${folded}`);
+            changed = true;
+            continue;
+          }
+
+          const simplified = simplifyAlgebra(op, l, r);
+          if (simplified !== null) {
+            addTransform(`Algebraic Simplification: ${l} ${op} ${r} -> ${simplified}`);
+            if (isSimpleLhs) {
+              invalidateAliasesOf(lhs);
+              env.set(lhs, simplified);
+            }
+            nextPass.push(`  ${lhs} = ${simplified}`);
+            changed = true;
+            continue;
+          }
+
+          if (l !== binMatch[1] || r !== binMatch[3]) {
+            changed = true;
+            addTransform(`Copy/Constant Propagation in ${lhs}`);
+          }
+          if (isSimpleLhs) {
+            invalidateAliasesOf(lhs);
+            env.delete(lhs);
+          }
+          nextPass.push(`  ${lhs} = ${l} ${op} ${r}`);
+          continue;
+        }
+
+        // Simple copy/literal assignment `lhs = val`
+        if (/^\S+$/.test(rhs)) {
+          const val = sub(rhs);
+          if (val !== rhs) {
+            changed = true;
+            addTransform(`Propagated '${rhs}' -> '${val}' into ${lhs}`);
+          }
+          if (isSimpleLhs) {
+            invalidateAliasesOf(lhs);
+            if (isNum(val) || /^[A-Za-z_][A-Za-z0-9_]*$/.test(val)) {
+              env.set(lhs, val);
+            } else {
+              env.delete(lhs);
+            }
+          }
+          nextPass.push(`  ${lhs} = ${val}`);
+          continue;
+        }
+
+        if (isSimpleLhs) {
+          invalidateAliasesOf(lhs);
+          env.delete(lhs);
+        }
+        nextPass.push(line);
+        continue;
+      }
+
+      nextPass.push(line);
+    }
+
+    // Track side-effecting stream chains (cout/cin/cerr/clog) so DCE never eliminates C++ I/O
+    const streamRoots = new Set(['cout', 'cerr', 'clog', 'cin', 'wcout', 'wcerr', 'wcin', 'std::cout', 'std::cerr', 'std::clog', 'std::cin']);
+    const sideEffectTemps = new Set<string>();
+    for (const line of nextPass) {
+      const s = line.trim();
+      const m = s.match(/^(t\d+)\s*=\s*(.+)$/);
+      if (!m) continue;
+      const rhs = m[2];
+      if (rhs.startsWith('call ') || rhs.startsWith('new ')) {
+        sideEffectTemps.add(m[1]);
+        continue;
+      }
+      const streamMatch = rhs.match(/^(\S+)\s+(?:<<|>>)\s+/);
+      if (streamMatch && (streamRoots.has(streamMatch[1]) || sideEffectTemps.has(streamMatch[1]))) {
+        sideEffectTemps.add(m[1]);
+      }
+    }
+
+    // Dead Temporary Elimination pass
+    const usedTokens = new Set<string>();
+    for (const line of nextPass) {
+      const s = line.trim();
+      if (s.includes(' = ')) {
+        const rhs = s.slice(s.indexOf(' = ') + 3);
+        for (const m of rhs.matchAll(/\bt\d+\b/g)) usedTokens.add(m[0]);
+        // Also keep LHS index temporaries like arr[t0] = 5
+        const lhs = s.slice(0, s.indexOf(' = '));
+        if (lhs.includes('[') || lhs.includes('.') || lhs.includes('->') || lhs.startsWith('*')) {
+          for (const m of lhs.matchAll(/\bt\d+\b/g)) usedTokens.add(m[0]);
+        }
+      } else {
+        for (const m of s.matchAll(/\bt\d+\b/g)) usedTokens.add(m[0]);
+      }
+    }
+
+    const pruned: string[] = [];
+    for (const line of nextPass) {
+      const s = line.trim();
+      const m = s.match(/^(t\d+)\s*=\s*(.+)$/);
+      if (m && !sideEffectTemps.has(m[1]) && !usedTokens.has(m[1])) {
+        addTransform(`Dead Code Elimination: removed unused temporary ${m[1]}`);
+        changed = true;
+        continue;
+      }
+      pruned.push(line);
+    }
+
+    current = pruned;
+    if (!changed) break;
+  }
+
+  const origCount = rawInstructions.length;
+  const optCount = current.length;
+  const reduced = Math.max(0, origCount - optCount);
+  const langLabel = language === 'cpp' ? 'C++' : language.toUpperCase();
+
+  return {
+    phase_number: 5,
+    phase_name: 'Code Optimization',
+    success: true,
+    description:
+      reduced > 0
+        ? `Reduced ${langLabel} TAC from ${origCount} to ${optCount} instruction(s) (${reduced} eliminated)`
+        : `Completed multi-pass optimization over ${optCount} instruction(s) (${transformations.length} transformation(s))`,
+    result: {
+      original: rawInstructions,
+      optimized: current,
+      transformations,
+      instructions_reduced: reduced,
+    },
+    explanation: '',
+    errors: [],
+  };
+}
+
+// ============================================================================
+// SECTION 6: PHASE 6 TARGET CODE GENERATION (GCC / G++ / JAVAC+JAVAP)
+// ============================================================================
+
+const REFPTR_RE = /QWORD PTR \.refptr\.(_Z[A-Za-z0-9_]+)(?:\[rip\])?/g;
+
+function demangleText(text: string): string {
+  const cxxfilt = whichTool('c++filt');
+  if (!cxxfilt) return text;
+  try {
+    const res = spawnSync(cxxfilt, [], { input: text, encoding: 'utf-8', timeout: 5000 });
+    if (res.status === 0 && res.stdout) return res.stdout;
+  } catch {
+    // Ignore demangler fallback failure
+  }
+  return text;
+}
+
+function shortenCxxNames(line: string): string {
+  return line
+    .replaceAll(
+      'std::basic_ostream<char, std::char_traits<char> >& std::operator<< <std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&, char const*)',
+      'std::operator<<(ostream&, const char*)'
+    )
+    .replaceAll(
+      'std::basic_ostream<char, std::char_traits<char> >::operator<<(std::basic_ostream<char, std::char_traits<char> >& (*)(std::basic_ostream<char, std::char_traits<char> >&))',
+      'std::ostream::operator<<(endl)'
+    )
+    .replaceAll(
+      'std::basic_ostream<char, std::char_traits<char> >::operator<<(int)',
+      'std::ostream::operator<<(int)'
+    )
+    .replaceAll(
+      'std::basic_ostream<char, std::char_traits<char> >& std::endl<char, std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&)',
+      'std::endl'
+    );
+}
+
+function formatReadableAssembly(rawAsm: string): string {
+  let text = rawAsm.replace(REFPTR_RE, '$1');
+  text = demangleText(text);
+
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let skipFn = false;
+  let skipSection = false;
+  const skipLabels = new Set(['__tcf_0', '_GLOBAL__sub_I_main']);
+  const skipPrefixes = [
+    '.file', '.ident', '.def', '.scl', '.type', '.endef',
+    '.intel_syntax', '.align', '.space', '.lcomm', '.linkonce',
+    '.seh_', '.globl', '.text',
+  ];
+
+  for (const line of lines) {
+    const stripped = line.trim();
+    if (skipPrefixes.some((p) => stripped.startsWith(p))) continue;
+    if (stripped === 'call\t__main' || stripped === 'call __main') continue;
+
+    if (stripped.startsWith('.section')) {
+      if (stripped.includes('.refptr.') || stripped.includes('.ctors') || stripped.includes('.dtors')) {
+        skipSection = true;
+      }
+      continue;
+    }
+    if (skipSection) {
+      if (stripped.endsWith(':') && !stripped.startsWith('.refptr.')) skipSection = false;
+      else continue;
+    }
+    if (stripped.endsWith(':')) {
+      const lbl = stripped.slice(0, -1);
+      if (lbl === 'std::piecewise_construct') continue;
+      if (
+        skipLabels.has(lbl) ||
+        lbl.startsWith('__static_initialization_and_destruction_0') ||
+        lbl.startsWith('_GLOBAL__sub_I_') ||
+        lbl.startsWith('.refptr.')
+      ) {
+        skipFn = true;
+        continue;
+      }
+      if (!lbl.startsWith('.L') || lbl.startsWith('.LC')) skipFn = false;
+    }
+    if (skipFn) continue;
+    out.push(shortenCxxNames(line));
+  }
+
+  return out.join('\n').trim() || rawAsm.trim();
+}
+
+function sanitizeTempDirPath(text: string, tmpdir: string): string {
+  if (!text) return text;
+  const escaped = tmpdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`${escaped}[\\\\/]?`, 'g'), '');
+}
+
+function collectClassNames(dir: string, prefix = ''): string[] {
+  const names: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      const subPrefix = prefix ? `${prefix}.${entry.name}` : entry.name;
+      names.push(...collectClassNames(path.join(dir, entry.name), subPrefix));
+    } else if (entry.isFile() && entry.name.endsWith('.class')) {
+      const cls = entry.name.slice(0, -6);
+      names.push(prefix ? `${prefix}.${cls}` : cls);
+    }
+  }
+  return names;
+}
+
+function runNativeAssemblyTarget(language: 'c' | 'cpp', code: string): PhaseResult {
+  const compiler = language === 'c' ? 'gcc' : 'g++';
+  const ext = language === 'c' ? 'c' : 'cpp';
+  const flags =
+    language === 'cpp'
+      ? ['-std=c++17', '-S', '-O0', '-masm=intel', '-fno-asynchronous-unwind-tables', '-fno-ident']
+      : ['-S', '-O0', '-masm=intel', '-fno-asynchronous-unwind-tables', '-fno-ident'];
+  const toolLabel = language === 'cpp' ? 'g++ -std=c++17 -S -O0 -masm=intel' : 'gcc -S -O0 -masm=intel';
+  const compilerPath = whichTool(compiler);
+
+  if (!compilerPath) {
+    const msg = `${compiler} not found in PATH`;
+    return {
+      phase_number: 6,
+      phase_name: 'Target Code Generation',
+      success: false,
+      description: `${compiler.toUpperCase()} is not available in PATH`,
+      result: { status: 'failed', assembly: null, compiler_error: msg, compiler_errors: msg, failure_reason: msg },
+      explanation: '',
+      errors: [msg],
+    };
+  }
+
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'polycompile-asm-'));
+  try {
+    const srcName = `source.${ext}`;
+    const asmName = 'source.s';
+    fs.writeFileSync(path.join(tmpdir, srcName), code, 'utf-8');
+    const env = getSanitizedExecEnv(tmpdir);
+
+    const proc = spawnSync(compilerPath, [...flags, '-o', asmName, srcName], {
+      cwd: tmpdir,
+      env,
+      encoding: 'utf-8',
+      timeout: 15000,
+    });
+    if (proc.error && (proc.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: `${compiler.toUpperCase()} assembly generation timed out`,
+        result: { status: 'failed', assembly: null, compiler_error: 'Timeout', compiler_errors: 'Timeout', failure_reason: 'Timed out after 15s' },
+        explanation: '',
+        errors: [`${compiler.toUpperCase()} timed out after 15s`],
+      };
+    }
+    if (proc.status !== 0) {
+      const errOut = sanitizeTempDirPath((proc.stderr || '').trim() || `${compiler} exited with code ${proc.status}`, tmpdir);
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: `${compiler.toUpperCase()} compilation to assembly failed`,
+        result: { status: 'failed', assembly: null, compiler_error: errOut, compiler_errors: errOut, failure_reason: errOut.split('\n')[0] || 'Compilation failed' },
+        explanation: '',
+        errors: [errOut],
+      };
+    }
+
+    const cleanAssembly = formatReadableAssembly(fs.readFileSync(path.join(tmpdir, asmName), 'utf-8'));
+    return {
+      phase_number: 6,
+      phase_name: 'Target Code Generation',
+      success: true,
+      description: `${compiler.toUpperCase()} generated ${cleanAssembly.split('\n').length} lines of x86-64 assembly`,
+      result: { status: 'success', assembly: cleanAssembly, tool: toolLabel, compiler_error: null, failure_reason: null },
+      explanation: '',
+      errors: [],
+    };
+  } finally {
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  }
+}
+
+function runJavaBytecodeTarget(code: string): PhaseResult {
+  const javacPath = whichTool('javac');
+  const javapPath = findJavap();
+
+  if (!javacPath) {
+    const msg = 'Java JDK compiler (javac) not found in PATH or JAVA_HOME; real JVM bytecode generation (Phase 6) requires javac and javap.';
+    return {
+      phase_number: 6,
+      phase_name: 'Target Code Generation',
+      success: false,
+      description: 'javac compiler unavailable in runtime environment',
+      result: {
+        status: 'failed',
+        bytecode: null,
+        compiler_error: msg,
+        compiler_errors: msg,
+        failure_reason: 'JDK toolchain (javac / javap) not found',
+      },
+      explanation: '',
+      errors: [msg],
+    };
+  }
+
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'polycompile-java-'));
+  try {
+    const { className, fqcn } = extractJavaEntryMeta(code);
+    const srcName = `${className}.java`;
+    fs.writeFileSync(path.join(tmpdir, srcName), code, 'utf-8');
+    const env = getSanitizedExecEnv(tmpdir);
+
+    const comp = spawnSync(javacPath, ['-d', '.', srcName], {
+      encoding: 'utf-8',
+      timeout: 15000,
+      cwd: tmpdir,
+      env,
+    });
+    if (comp.status !== 0) {
+      const errOut = sanitizeTempDirPath((comp.stderr || '').trim() || `javac exited with code ${comp.status}`, tmpdir);
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: 'javac compilation failed',
+        result: { status: 'failed', bytecode: null, compiler_error: errOut, compiler_errors: errOut, failure_reason: errOut.split('\n')[0] || 'javac failed' },
+        explanation: '',
+        errors: [errOut],
+      };
+    }
+
+    const classNames = collectClassNames(tmpdir);
+    if (classNames.length === 0) {
+      const msg = 'javac produced no .class files from source.';
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: 'No compiled classes produced',
+        result: { status: 'failed', bytecode: null, compiler_error: msg, compiler_errors: msg, failure_reason: msg },
+        explanation: '',
+        errors: [msg],
+      };
+    }
+
+    if (!javapPath) {
+      const msg = `javac compiled ${classNames.length} .class file(s), but javap disassembler was not found in JDK bin.`;
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: 'javap disassembler unavailable',
+        result: { status: 'failed', bytecode: null, compiler_error: msg, compiler_errors: msg, failure_reason: 'javap not found' },
+        explanation: '',
+        errors: [msg],
+      };
+    }
+
+    const dis = spawnSync(javapPath, ['-c', '-p', '-cp', '.', ...(classNames.length > 0 ? classNames : [fqcn])], {
+      cwd: tmpdir,
+      env,
+      encoding: 'utf-8',
+      timeout: 15000,
+    });
+    if (dis.status !== 0) {
+      const errOut = sanitizeTempDirPath((dis.stderr || '').trim() || `javap exited with code ${dis.status}`, tmpdir);
+      return {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: 'javap bytecode disassembly failed',
+        result: { status: 'failed', bytecode: null, compiler_error: errOut, compiler_errors: errOut, failure_reason: errOut.split('\n')[0] || 'javap failed' },
+        explanation: '',
+        errors: [errOut],
+      };
+    }
+
+    const bytecode = (dis.stdout || '').trim();
+    return {
+      phase_number: 6,
+      phase_name: 'Target Code Generation',
+      success: true,
+      description: `javap disassembled ${bytecode.split('\n').length} lines of JVM bytecode across ${classNames.length} class(es)`,
+      result: { status: 'success', bytecode, tool: 'javac + javap -c -p', compiler_error: null, failure_reason: null },
+      explanation: '',
+      errors: [],
+    };
+  } finally {
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// SECTION 7: ALL 18 LANGUAGE-SPECIFIC PHASE MODULES & PIPELINE ENTRY POINTS
+// ============================================================================
+
+const C_KEYWORDS = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
+  'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
+  'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
+  'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', '_Bool',
+  '_Complex', '_Imaginary', '_Alignas', '_Alignof', '_Atomic', '_Generic', '_Noreturn',
+  '_Static_assert', '_Thread_local', 'bool', 'true', 'false', 'size_t',
+]);
+
+const CPP_KEYWORDS = new Set([
+  ...C_KEYWORDS,
+  'alignas', 'alignof', 'and', 'and_eq', 'asm', 'bitand', 'bitor', 'bool', 'catch',
+  'class', 'compl', 'concept', 'consteval', 'constexpr', 'constinit', 'const_cast',
+  'co_await', 'co_return', 'co_yield', 'decltype', 'delete', 'dynamic_cast', 'explicit',
+  'export', 'false', 'friend', 'mutable', 'namespace', 'new', 'noexcept', 'not',
+  'not_eq', 'nullptr', 'operator', 'or', 'or_eq', 'private', 'protected', 'public',
+  'reinterpret_cast', 'requires', 'static_assert', 'static_cast', 'template', 'this',
+  'thread_local', 'throw', 'true', 'try', 'typeid', 'typename', 'using', 'virtual',
+  'wchar_t', 'xor', 'xor_eq', 'override', 'final',
+]);
+
+const JAVA_KEYWORDS = new Set([
+  'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class',
+  'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final',
+  'finally', 'float', 'for', 'goto', 'if', 'implements', 'import', 'instanceof', 'int',
+  'interface', 'long', 'native', 'new', 'package', 'private', 'protected', 'public',
+  'return', 'short', 'static', 'strictfp', 'super', 'switch', 'synchronized', 'this',
+  'throw', 'throws', 'transient', 'try', 'void', 'volatile', 'while', 'true', 'false',
+  'null', 'var', 'record', 'sealed', 'permits', 'yield',
+]);
+
+// --- C (Phases 1..6) ---
+export const C_PHASES = {
+  lexical: (code: string) =>
+    runLexer(code, {
+      language: 'c',
+      keywords: C_KEYWORDS,
+      allowPreprocessor: true,
+      allowRawStrings: false,
+      allowTextBlocks: false,
+      allowAnnotations: false,
+      allowDigitQuoteSep: false,
+      allowDollarId: false,
+    }),
+  syntax: (code: string, tokens: Token[]) => runSyntaxPhase('c', code, tokens),
+  semantic: (ast: AstProgram) => runSemanticPhase('c', ast),
+  ir: (ast: AstProgram) => new UnifiedIRGenerator('c').generate(ast),
+  optimization: (instructions: string[]) => runOptimizerPhase('c', instructions),
+  target: (code: string) => runNativeAssemblyTarget('c', code),
+};
+
+// --- C++ (Phases 7..12) ---
+export const CPP_PHASES = {
+  lexical: (code: string) =>
+    runLexer(code, {
+      language: 'cpp',
+      keywords: CPP_KEYWORDS,
+      allowPreprocessor: true,
+      allowRawStrings: true,
+      allowTextBlocks: false,
+      allowAnnotations: false,
+      allowDigitQuoteSep: true,
+      allowDollarId: false,
+    }),
+  syntax: (code: string, tokens: Token[]) => runSyntaxPhase('cpp', code, tokens),
+  semantic: (ast: AstProgram) => runSemanticPhase('cpp', ast),
+  ir: (ast: AstProgram) => new UnifiedIRGenerator('cpp').generate(ast),
+  optimization: (instructions: string[]) => runOptimizerPhase('cpp', instructions),
+  target: (code: string) => runNativeAssemblyTarget('cpp', code),
+};
+
+// --- Java (Phases 13..18) ---
+export const JAVA_PHASES = {
+  lexical: (code: string) =>
+    runLexer(code, {
+      language: 'java',
+      keywords: JAVA_KEYWORDS,
+      allowPreprocessor: false,
+      allowRawStrings: false,
+      allowTextBlocks: true,
+      allowAnnotations: true,
+      allowDigitQuoteSep: false,
+      allowDollarId: true,
+    }),
+  syntax: (code: string, tokens: Token[]) => runSyntaxPhase('java', code, tokens),
+  semantic: (ast: AstProgram) => runSemanticPhase('java', ast),
+  ir: (ast: AstProgram) => new UnifiedIRGenerator('java').generate(ast),
+  optimization: (instructions: string[]) => runOptimizerPhase('java', instructions),
+  target: (code: string) => runJavaBytecodeTarget(code),
+};
+
+function runPipelineForLanguage(
+  language: LangId,
+  modules: typeof C_PHASES,
+  code: string
+): AnalyzeResponse {
+  if (code.trim().length === 0) {
+    const emptySyntax: SyntaxAnalysisResult = {
+      status: 'invalid',
+      summary: {
+        functions: 0,
+        classes_or_structs: 0,
+        declarations: 0,
+        control_flow_statements: 0,
+        total_statements: 0,
+      },
+      constructs: [],
+      validations: [
+        { check: 'Balanced Delimiters ((), {}, [])', passed: true, detail: 'No delimiters present.' },
+        { check: 'Statement Terminators & Block Structure', passed: true, detail: 'No statements present.' },
+        {
+          check: `${language === 'cpp' ? 'C++' : language.toUpperCase()} Top-Level Grammar`,
+          passed: false,
+          detail: 'Source file is empty.',
+        },
+      ],
+      syntax_errors: [{ line: 1, column: 1, message: 'Source input is empty' }],
+    };
+
+    const emptyPhases: PhaseResult[] = [
+      {
+        phase_number: 1,
+        phase_name: 'Lexical Analysis',
+        success: false,
+        description: 'Empty source input (0 tokens scanned)',
+        result: [],
+        explanation: '',
+        errors: ['Empty source input: no tokens found'],
+      },
+      {
+        phase_number: 2,
+        phase_name: 'Syntax Analysis',
+        success: false,
+        description: 'Source input is empty; no declarations to parse',
+        result: emptySyntax,
+        explanation: '',
+        errors: ['Line 1, Col 1: Source input is empty'],
+      },
+      {
+        phase_number: 3,
+        phase_name: 'Semantic Analysis',
+        success: false,
+        description: 'No declarations or symbols to analyze',
+        result: { symbol_table: [], checks_passed: [], scope_count: 0 },
+        explanation: '',
+        errors: ['No declarations or symbols to analyze'],
+      },
+      {
+        phase_number: 4,
+        phase_name: 'Intermediate Code Generation',
+        success: false,
+        description: 'No AST declarations available to generate intermediate code',
+        result: { instructions: [], temp_count: 0, label_count: 0 },
+        explanation: '',
+        errors: ['No valid executable declarations or statements available for intermediate code generation'],
+      },
+      {
+        phase_number: 5,
+        phase_name: 'Code Optimization',
+        success: false,
+        description: 'No intermediate instructions available to optimize',
+        result: { original: [], optimized: [], transformations: [], instructions_reduced: 0 },
+        explanation: '',
+        errors: ['No intermediate code instructions available for optimization'],
+      },
+      {
+        phase_number: 6,
+        phase_name: 'Target Code Generation',
+        success: false,
+        description: 'Cannot generate target code from empty source input',
+        result: {
+          status: 'failed',
+          assembly: null,
+          bytecode: null,
+          compiler_error: 'Source input is empty',
+          compiler_errors: 'Source input is empty',
+          failure_reason: 'Source input is empty',
+        },
+        explanation: '',
+        errors: ['Cannot generate target code from empty source input'],
+      },
+    ];
+
+    return {
+      language,
+      success: false,
+      phases: emptyPhases,
+      errors: ['Source input is empty'],
+    };
+  }
+
+  const phases: PhaseResult[] = [];
+  const errors: string[] = [];
+
+  const lexOut = modules.lexical(code);
+  phases.push(lexOut.phase);
+  if (!lexOut.phase.success) errors.push(...lexOut.phase.errors);
+
+  const synOut = modules.syntax(code, lexOut.tokens);
+  phases.push(synOut.phase);
+  if (!synOut.phase.success) errors.push(...synOut.phase.errors);
+
+  const semOut = modules.semantic(synOut.ast);
+  phases.push(semOut);
+  if (!semOut.success) errors.push(...semOut.errors);
+
+  const irOut = modules.ir(synOut.ast);
+  phases.push(irOut.phase);
+  if (!irOut.phase.success) errors.push(...irOut.phase.errors);
+
+  const optOut = modules.optimization(irOut.instructions);
+  phases.push(optOut);
+  if (!optOut.success) errors.push(...optOut.errors);
+
+  const tgtOut = modules.target(code);
+  phases.push(tgtOut);
+  if (!tgtOut.success) errors.push(...tgtOut.errors);
+
+  return {
+    language,
+    success: phases.every((p) => p.success),
+    phases,
+    errors,
+  };
+}
+
+export function analyzeC(code: string): AnalyzeResponse {
+  return runPipelineForLanguage('c', C_PHASES, code);
+}
+
+export function analyzeCpp(code: string): AnalyzeResponse {
+  return runPipelineForLanguage('cpp', CPP_PHASES, code);
+}
+
+export function analyzeJava(code: string): AnalyzeResponse {
+  return runPipelineForLanguage('java', JAVA_PHASES, code);
+}
