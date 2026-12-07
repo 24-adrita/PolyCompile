@@ -1,0 +1,150 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: #1a1510;
+  color: #cfc2ae;
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  margin: 0;
+  padding: 0;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #1a1510;
+}
+::-webkit-scrollbar-thumb {
+  background: #4a3520;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #b87333;
+}
+
+@keyframes polyFadeUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes polyStageFade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes polyLineFlow {
+  0% {
+    stroke-dashoffset: 60;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes polyTokenDrift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.86;
+  }
+  50% {
+    transform: translate3d(3px, -1px, 0);
+    opacity: 1;
+  }
+}
+
+@keyframes polyCaret {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  50%,
+  95% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes polyCopperSweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
+  }
+  15%,
+  85% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(400%, 0, 0);
+    opacity: 0;
+  }
+}
+
+.animate-poly-fade-up {
+  animation: polyFadeUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-poly-stage {
+  animation: polyStageFade 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-poly-line-flow {
+  stroke-dasharray: 5 10;
+  animation: polyLineFlow 1.6s linear infinite;
+}
+
+.animate-poly-token {
+  animation: polyTokenDrift 2.4s ease-in-out infinite;
+}
+
+.animate-poly-caret {
+  animation: polyCaret 0.9s steps(1) infinite;
+}
+
+.animate-poly-copper-sweep {
+  animation: polyCopperSweep 5.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-poly-fade-up,
+  .animate-poly-stage,
+  .animate-poly-line-flow,
+  .animate-poly-token,
+  .animate-poly-caret,
+  .animate-poly-copper-sweep {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "PolyCompile",
+  "description": "Interactive multi-language compiler lab and visualizer for C, C++, and Java covering all 6 compilation phases plus live program execution.",
+  "requestFramePermissions": []
+}
