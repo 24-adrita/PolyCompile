@@ -53,43 +53,71 @@ const definePolyCompileMonacoTheme = (monaco: any) => {
     base: 'vs-dark',
     inherit: true,
     rules: [
-      { token: 'comment', foreground: '8c7a66', fontStyle: 'italic' },
-      { token: 'keyword', foreground: 'ffbf00' },
-      { token: 'type', foreground: 'cd7f32' },
-      { token: 'type.identifier', foreground: 'cd7f32' },
-      { token: 'string', foreground: '8ec07c' },
-      { token: 'number', foreground: 'e59838' },
-      { token: 'delimiter', foreground: 'a8927b' },
-      { token: 'operator', foreground: 'd4b48c' },
+      { token: '', foreground: 'B8B1A6' },
+      { token: 'identifier', foreground: 'B8B1A6' },
+      { token: 'variable', foreground: 'B8B1A6' },
+      { token: 'comment', foreground: '7B746A', fontStyle: 'italic' },
+      { token: 'keyword', foreground: 'D49A6A' },
+      { token: 'keyword.control', foreground: 'D49A6A' },
+      { token: 'storage.type', foreground: 'D49A6A' },
+      { token: 'meta.preprocessor', foreground: 'B8896C' },
+      { token: 'keyword.directive', foreground: 'B8896C' },
+      { token: 'annotation', foreground: 'B8896C' },
+      { token: 'type', foreground: '88B2AD' },
+      { token: 'type.identifier', foreground: '88B2AD' },
+      { token: 'entity.name.function', foreground: 'C6A47E' },
+      { token: 'support.function', foreground: 'C6A47E' },
+      { token: 'string', foreground: '93B382' },
+      { token: 'string.escape', foreground: 'C98F76' },
+      { token: 'number', foreground: 'C98F76' },
+      { token: 'delimiter', foreground: '9E978B' },
+      { token: 'delimiter.curly', foreground: '9E978B' },
+      { token: 'delimiter.bracket', foreground: '9E978B' },
+      { token: 'delimiter.parenthesis', foreground: '9E978B' },
+      { token: 'delimiter.square', foreground: '9E978B' },
+      { token: 'delimiter.angle', foreground: '9E978B' },
+      { token: 'operator', foreground: '9E978B' },
     ],
     colors: {
-      'editor.background': '#1a1510',
-      'editor.foreground': '#e8d5b7',
-      'editor.lineHighlightBackground': '#231a0f',
-      'editor.lineHighlightBorder': '#2f2317',
-      'editorLineNumber.foreground': '#6e5a47',
-      'editorLineNumber.activeForeground': '#cd7f32',
-      'editorGutter.background': '#1a1510',
-      'editorCursor.foreground': '#ffbf00',
-      'editor.selectionBackground': '#4a352099',
-      'editor.inactiveSelectionBackground': '#4a352055',
-      'editorIndentGuide.background1': '#2b2015',
-      'editorIndentGuide.activeBackground1': '#4a3520',
-      'editorBracketMatch.background': '#4a352066',
-      'editorBracketMatch.border': '#b87333',
+      'editor.background': '#1c1a17',
+      'editor.foreground': '#B8B1A6',
+      'editor.lineHighlightBackground': '#24201c',
+      'editor.lineHighlightBorder': '#322c26',
+      'editorLineNumber.foreground': '#6d665d',
+      'editorLineNumber.activeForeground': '#D49A6A',
+      'editorGutter.background': '#1c1a17',
+      'editorCursor.foreground': '#D49A6A',
+      'editor.selectionBackground': '#453b3199',
+      'editor.inactiveSelectionBackground': '#3a322a55',
+      'editorIndentGuide.background1': '#2a2520',
+      'editorIndentGuide.activeBackground1': '#4a4138',
+      'editorBracketMatch.background': '#453b3155',
+      'editorBracketMatch.border': '#D49A6A',
+      'editorBracketHighlight.foreground1': '#9E978B',
+      'editorBracketHighlight.foreground2': '#9E978B',
+      'editorBracketHighlight.foreground3': '#9E978B',
+      'editorBracketHighlight.foreground4': '#9E978B',
+      'editorBracketHighlight.foreground5': '#9E978B',
+      'editorBracketHighlight.foreground6': '#9E978B',
     },
   });
 };
 
 const EDITOR_OPTIONS = {
   fontSize: 13.5,
-  fontFamily: "'Consolas', 'JetBrains Mono', 'Courier New', monospace",
+  lineHeight: 21,
+  letterSpacing: 0.2,
+  fontWeight: '400',
+  fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', monospace",
   fontLigatures: false,
   minimap: { enabled: false },
   scrollBeyondLastLine: false,
   wordWrap: 'on' as const,
   lineNumbers: 'on' as const,
   renderLineHighlight: 'all' as const,
+  renderWhitespace: 'selection' as const,
+  bracketPairColorization: { enabled: false },
+  guides: { indentation: true, bracketPairs: false },
   automaticLayout: true,
   tabSize: 4,
   cursorBlinking: 'blink' as const,
@@ -97,7 +125,7 @@ const EDITOR_OPTIONS = {
   cursorStyle: 'line' as const,
   cursorWidth: 2,
   fixedOverflowWidgets: true,
-  padding: { top: 8, bottom: 8 },
+  padding: { top: 10, bottom: 10 },
 };
 
 function TacInstructionList({
@@ -457,10 +485,7 @@ function PhasePanel({
               (s.used_at || []).map((l: number) => `L${l}`).join(', ') || '-'
             }`
         );
-        const checks = (r.checks_passed || []).map((c: string) => `✓ ${c}`);
-        const payload = [header, '', 'Name\tType\tScope\tDeclared\tUsed At', ...rows, '', ...checks].join(
-          '\n'
-        );
+        const payload = [header, '', 'Name\tType\tScope\tDeclared\tUsed At', ...rows].join('\n');
         try {
           await navigator.clipboard.writeText(payload);
           setCopiedSemantic(true);
@@ -567,17 +592,6 @@ function PhasePanel({
                 </table>
               </div>
 
-              {/* Inline Semantic Validation Strip (single line below table) */}
-              {r.checks_passed && r.checks_passed.length > 0 && (
-                <div className="flex items-center gap-x-4 flex-nowrap whitespace-nowrap overflow-x-auto pt-0.5 text-xs font-mono text-steam-success">
-                  {r.checks_passed.map((c: string, i: number) => (
-                    <span key={i} className="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                      <span>✓</span>
-                      <span>{c}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
             </>
           )}
         </div>
@@ -1002,30 +1016,30 @@ export default function App() {
             <svg viewBox="0 0 36 36" className="w-5 h-5" aria-hidden="true">
               <polygon
                 points="18,2 32,10 32,26 18,34 4,26 4,10"
-                fill="#1a1510"
-                stroke="#b87333"
+                fill="#1e1b18"
+                stroke="#b67b50"
                 strokeWidth="2"
               />
               <polygon
                 points="18,5 29,11.5 29,24.5 18,31 7,24.5 7,11.5"
-                fill="#2a1f14"
-                stroke="#ffe082"
+                fill="#2e2924"
+                stroke="#D49A6A"
                 strokeWidth="0.9"
                 strokeOpacity="0.65"
               />
               <path
                 d="M12.5 14L8.5 18l4 4M23.5 14l4 4-4 4"
                 fill="none"
-                stroke="#e8d5b7"
+                stroke="#CFC2AE"
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
-              <path d="M16 23l2.2-10h1.6L17.6 23H16z" fill="#ffe082" />
+              <path d="M16 23l2.2-10h1.6L17.6 23H16z" fill="#D49A6A" />
             </svg>
           </div>
           <div className="flex items-baseline gap-2.5 min-w-0">
-            <h1 className="text-sm sm:text-base font-bold text-[#ffe082] tracking-wide whitespace-nowrap">
+            <h1 className="text-sm sm:text-base font-bold text-[#D49A6A] tracking-wide whitespace-nowrap">
               PolyCompile
             </h1>
             <span className="hidden sm:inline text-xs font-mono text-steam-muted whitespace-nowrap">
@@ -1047,7 +1061,7 @@ export default function App() {
             type="button"
             onClick={handleRun}
             disabled={running}
-            className="flex items-center gap-1.5 px-3 py-1 bg-steam-bronze hover:bg-steam-amber border border-steam-amber/60 text-steam-bg font-bold text-xs rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-steam-gold"
+            className="flex items-center gap-1.5 px-3 py-1 bg-steam-bronze hover:bg-[#D49A6A] border border-[#D49A6A]/65 text-steam-bg font-bold text-xs rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-steam-gold"
           >
             <svg viewBox="0 0 20 20" className="w-3.5 h-3.5 shrink-0" fill="currentColor" aria-hidden="true">
               <path d="M6.5 4.5v11l9-5.5-9-5.5z" />
@@ -1059,7 +1073,7 @@ export default function App() {
             type="button"
             onClick={handleAnalyze}
             disabled={analyzing}
-            className="flex items-center gap-1.5 px-3 py-1 bg-[#3a2b1c] hover:bg-[#4a3723] border border-[#d4944a] hover:border-[#ffe082] text-[#ffe082] font-semibold text-xs rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ffe082]"
+            className="flex items-center gap-1.5 px-3 py-1 bg-[#2c251f] hover:bg-[#383028] border border-[#D49A6A]/70 hover:border-[#D49A6A] text-[#D49A6A] font-semibold text-xs rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#D49A6A]"
           >
             <svg
               viewBox="0 0 20 20"

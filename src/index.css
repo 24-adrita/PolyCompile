@@ -9,8 +9,8 @@
 }
 
 body {
-  background-color: #1a1510;
-  color: #e8d5b7;
+  background-color: #1e1b18;
+  color: #CFC2AE;
   font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
   margin: 0;
   padding: 0;
@@ -21,12 +21,12 @@ body {
   height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: #1a1510;
+  background: #1e1b18;
 }
 ::-webkit-scrollbar-thumb {
-  background: #4a3520;
+  background: #413931;
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #b87333;
+  background: #D49A6A;
 }

@@ -9,14 +9,14 @@ const CLogo: React.FC<{ active: boolean }> = ({ active }) => (
   <svg viewBox="0 0 32 32" className="w-5 h-5 transition-transform duration-150 group-hover:scale-105" aria-hidden="true">
     <polygon
       points="16,2 28,9 28,23 16,30 4,23 4,9"
-      fill={active ? '#2a1f14' : '#1a1510'}
-      stroke={active ? '#ffbf00' : '#4a3520'}
+      fill={active ? '#2e2924' : '#1e1b18'}
+      stroke={active ? '#D49A6A' : '#413931'}
       strokeWidth="1.5"
     />
     <path
       d="M20.5 12.2A5.5 5.5 0 1 0 20.5 19.8"
       fill="none"
-      stroke={active ? '#e8d5b7' : '#a8927b'}
+      stroke={active ? '#CFC2AE' : '#9E978B'}
       strokeWidth="2.6"
       strokeLinecap="round"
     />
@@ -27,20 +27,20 @@ const CppLogo: React.FC<{ active: boolean }> = ({ active }) => (
   <svg viewBox="0 0 32 32" className="w-5 h-5 transition-transform duration-150 group-hover:scale-105" aria-hidden="true">
     <polygon
       points="16,2 28,9 28,23 16,30 4,23 4,9"
-      fill={active ? '#2a1f14' : '#1a1510'}
-      stroke={active ? '#ffbf00' : '#4a3520'}
+      fill={active ? '#2e2924' : '#1e1b18'}
+      stroke={active ? '#D49A6A' : '#413931'}
       strokeWidth="1.5"
     />
     <path
       d="M16.6 12.4A4.8 4.8 0 1 0 16.6 19.6"
       fill="none"
-      stroke={active ? '#e8d5b7' : '#a8927b'}
+      stroke={active ? '#CFC2AE' : '#9E978B'}
       strokeWidth="2.4"
       strokeLinecap="round"
     />
     <path
       d="M19.6 16h3.2M21.2 14.4v3.2M24 16h3.2M25.6 14.4v3.2"
-      stroke={active ? '#ffbf00' : '#b87333'}
+      stroke={active ? '#D49A6A' : '#b67b50'}
       strokeWidth="1.5"
       strokeLinecap="round"
     />
@@ -52,26 +52,26 @@ const JavaLogo: React.FC<{ active: boolean }> = ({ active }) => (
     <path
       d="M13.5 10.5c-1.2-1.8 1.6-3 0.8-5M18 10c-1-1.5 1.4-2.6 0.6-4.4"
       fill="none"
-      stroke={active ? '#ffbf00' : '#b87333'}
+      stroke={active ? '#D49A6A' : '#b67b50'}
       strokeWidth="1.6"
       strokeLinecap="round"
     />
     <path
       d="M9 13.5h12.5v6a5 5 0 0 1-5 5H14a5 5 0 0 1-5-5v-6z"
-      fill={active ? '#2a1f14' : '#1a1510'}
-      stroke={active ? '#e8d5b7' : '#a8927b'}
+      fill={active ? '#2e2924' : '#1e1b18'}
+      stroke={active ? '#CFC2AE' : '#9E978B'}
       strokeWidth="1.5"
     />
     <path
       d="M21.5 14.8h2a2.1 2.1 0 0 1 0 4.2h-2"
       fill="none"
-      stroke={active ? '#e8d5b7' : '#a8927b'}
+      stroke={active ? '#CFC2AE' : '#9E978B'}
       strokeWidth="1.5"
     />
     <path
       d="M7.5 27.2c4.8 1.2 11.8 1.2 16.5 0"
       fill="none"
-      stroke={active ? '#cd7f32' : '#4a3520'}
+      stroke={active ? '#c4885a' : '#413931'}
       strokeWidth="1.8"
       strokeLinecap="round"
     />
