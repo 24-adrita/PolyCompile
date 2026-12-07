@@ -2,6 +2,7 @@ import { useState, useCallback, useRef } from 'react';
 import Editor from '@monaco-editor/react';
 import { analyzeCode, executeCode } from './services/api';
 import { LanguageToolbar } from './components/LanguageToolbar';
+import { MONACO_THEME_NAME, setupPolyCompileMonaco } from './monacoSetup';
 import type {
   AnalyzeResponse,
   ExecuteResponse,
@@ -46,63 +47,6 @@ const FILE_META: Record<string, { filename: string; label: string; monaco: strin
   java: { filename: 'Main.java', label: 'Java', monaco: 'java' },
 };
 
-const MONACO_THEME_NAME = 'polycompile-dark';
-
-const definePolyCompileMonacoTheme = (monaco: any) => {
-  monaco?.editor?.defineTheme?.(MONACO_THEME_NAME, {
-    base: 'vs-dark',
-    inherit: true,
-    rules: [
-      { token: '', foreground: 'B8B1A6' },
-      { token: 'identifier', foreground: 'B8B1A6' },
-      { token: 'variable', foreground: 'B8B1A6' },
-      { token: 'comment', foreground: '7B746A', fontStyle: 'italic' },
-      { token: 'keyword', foreground: 'D49A6A' },
-      { token: 'keyword.control', foreground: 'D49A6A' },
-      { token: 'storage.type', foreground: 'D49A6A' },
-      { token: 'meta.preprocessor', foreground: 'B8896C' },
-      { token: 'keyword.directive', foreground: 'B8896C' },
-      { token: 'annotation', foreground: 'B8896C' },
-      { token: 'type', foreground: '88B2AD' },
-      { token: 'type.identifier', foreground: '88B2AD' },
-      { token: 'entity.name.function', foreground: 'C6A47E' },
-      { token: 'support.function', foreground: 'C6A47E' },
-      { token: 'string', foreground: '93B382' },
-      { token: 'string.escape', foreground: 'C98F76' },
-      { token: 'number', foreground: 'C98F76' },
-      { token: 'delimiter', foreground: '9E978B' },
-      { token: 'delimiter.curly', foreground: '9E978B' },
-      { token: 'delimiter.bracket', foreground: '9E978B' },
-      { token: 'delimiter.parenthesis', foreground: '9E978B' },
-      { token: 'delimiter.square', foreground: '9E978B' },
-      { token: 'delimiter.angle', foreground: '9E978B' },
-      { token: 'operator', foreground: '9E978B' },
-    ],
-    colors: {
-      'editor.background': '#1c1a17',
-      'editor.foreground': '#B8B1A6',
-      'editor.lineHighlightBackground': '#24201c',
-      'editor.lineHighlightBorder': '#322c26',
-      'editorLineNumber.foreground': '#6d665d',
-      'editorLineNumber.activeForeground': '#D49A6A',
-      'editorGutter.background': '#1c1a17',
-      'editorCursor.foreground': '#D49A6A',
-      'editor.selectionBackground': '#453b3199',
-      'editor.inactiveSelectionBackground': '#3a322a55',
-      'editorIndentGuide.background1': '#2a2520',
-      'editorIndentGuide.activeBackground1': '#4a4138',
-      'editorBracketMatch.background': '#453b3155',
-      'editorBracketMatch.border': '#D49A6A',
-      'editorBracketHighlight.foreground1': '#9E978B',
-      'editorBracketHighlight.foreground2': '#9E978B',
-      'editorBracketHighlight.foreground3': '#9E978B',
-      'editorBracketHighlight.foreground4': '#9E978B',
-      'editorBracketHighlight.foreground5': '#9E978B',
-      'editorBracketHighlight.foreground6': '#9E978B',
-    },
-  });
-};
-
 const EDITOR_OPTIONS = {
   fontSize: 13.5,
   lineHeight: 21,
@@ -116,7 +60,7 @@ const EDITOR_OPTIONS = {
   lineNumbers: 'on' as const,
   renderLineHighlight: 'all' as const,
   renderWhitespace: 'selection' as const,
-  bracketPairColorization: { enabled: false },
+  bracketPairColorization: { enabled: true },
   guides: { indentation: true, bracketPairs: false },
   automaticLayout: true,
   tabSize: 4,
@@ -1143,7 +1087,7 @@ export default function App() {
                   value={code}
                   onChange={(v) => setCode(v ?? '')}
                   theme={MONACO_THEME_NAME}
-                  beforeMount={definePolyCompileMonacoTheme}
+                  beforeMount={setupPolyCompileMonaco}
                   onMount={handleEditorMount}
                   options={EDITOR_OPTIONS}
                 />
