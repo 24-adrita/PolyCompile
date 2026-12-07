@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+frontend/dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Python cache & virtual environments
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Compiled artifacts & logs
+*.exe
+*.class
+*.o
+*.s
+*.log
+npm-debug.log*
+
+# Environment, IDE & OS files
+.env
+.env.*
+!.env.example
+.aistudio/
+.DS_Store
+Thumbs.db
